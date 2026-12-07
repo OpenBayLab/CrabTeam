@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 468" width="1120" height="468" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arrSlate" markerUnits="userSpaceOnUse" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 1 L 7.5 4 L 0 7 z" fill="#475569"/>
+    </marker>
+    <marker id="arrBlue" markerUnits="userSpaceOnUse" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 1 L 7.5 4 L 0 7 z" fill="#1D4ED8"/>
+    </marker>
+    <marker id="arrOrange" markerUnits="userSpaceOnUse" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 1 L 7.5 4 L 0 7 z" fill="#C2410C"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="468" fill="#FFFFFF"/>
+
+  <!-- ==================== (a) 云侧模式 ==================== -->
+  <text x="282" y="28" font-size="15" font-weight="700" text-anchor="middle" fill="#0F172A">(a) 云侧模式（MODE=cloud）</text>
+
+  <!-- 云端区域 (a) -->
+  <rect x="24" y="44" width="516" height="154" rx="4" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="40" y="64" font-size="12" font-weight="700" fill="#1E40AF">云端 · Hub 服务器</text>
+
+  <!-- Hub (a) -->
+  <rect x="40" y="76" width="172" height="108" rx="3" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.5"/>
+  <text x="126" y="125" font-size="13.5" font-weight="700" text-anchor="middle" fill="#1E3A8A">CrabTeam Hub</text>
+  <text x="126" y="146" font-size="11" text-anchor="middle" fill="#475569">消息 · 计划 · 共享文件</text>
+
+  <!-- IPC (48px 双箭头) -->
+  <line x1="214" y1="100" x2="262" y2="100" stroke="#1D4ED8" stroke-width="1.5" marker-start="url(#arrBlue)" marker-end="url(#arrBlue)"/>
+  <text x="238" y="91" font-size="10" font-weight="700" text-anchor="middle" fill="#1D4ED8">IPC</text>
+
+  <!-- 内置 Agent 服务 (a) -->
+  <rect x="264" y="76" width="260" height="48" rx="3" fill="#DBEAFE" stroke="#1D4ED8" stroke-width="2.2"/>
+  <text x="394" y="98" font-size="13" font-weight="700" text-anchor="middle" fill="#1E3A8A">★ 内置 Agent 运行时</text>
+  <text x="394" y="115" font-size="11" font-weight="600" text-anchor="middle" fill="#1E40AF">集中运行 Manager + 各成员 Avatar</text>
+
+  <!-- Agent -> Podman (24px 单向箭头) -->
+  <line x1="394" y1="125" x2="394" y2="149" stroke="#1D4ED8" stroke-width="1.5" marker-end="url(#arrBlue)"/>
+  <rect x="264" y="150" width="260" height="34" rx="3" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.5"/>
+  <text x="394" y="171" font-size="12" font-weight="700" text-anchor="middle" fill="#1E3A8A">Podman 容器沙箱</text>
+
+  <!-- HTTPS 总线 (a)：主干 40px + 左右分支各 28px -->
+  <line x1="149" y1="186" x2="149" y2="254" stroke="#475569" stroke-width="1.5" marker-start="url(#arrSlate)" marker-end="url(#arrSlate)"/>
+  <path d="M 149 226 L 415 226 L 415 254" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arrSlate)"/>
+  <text x="282" y="219" font-size="10.5" font-weight="700" text-anchor="middle" fill="#334155">HTTPS</text>
+
+  <!-- 本地 · 管理员端 (a) -->
+  <rect x="24" y="256" width="250" height="166" rx="4" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="38" y="276" font-size="12" font-weight="700" fill="#9A3412">本地 · 管理员端</text>
+
+  <rect x="38" y="286" width="222" height="38" rx="3" fill="#FFFFFF" stroke="#FB923C" stroke-width="1.5"/>
+  <text x="149" y="309" font-size="12" font-weight="700" text-anchor="middle" fill="#7C2D12">Client + 本地 WebUI</text>
+
+  <!-- 34px 双箭头 -->
+  <line x1="149" y1="326" x2="149" y2="360" stroke="#C2410C" stroke-width="1.5" marker-start="url(#arrOrange)" marker-end="url(#arrOrange)"/>
+
+  <rect x="38" y="362" width="222" height="44" rx="3" fill="#FFFFFF" stroke="#FB923C" stroke-width="1.5"/>
+  <text x="149" y="388" font-size="12" font-weight="700" text-anchor="middle" fill="#7C2D12">工作目录</text>
+
+  <!-- 本地 · 成员端 (a) -->
+  <rect x="290" y="256" width="250" height="166" rx="4" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="304" y="276" font-size="12" font-weight="700" fill="#9A3412">本地 · 成员端（×N）</text>
+
+  <rect x="304" y="286" width="222" height="38" rx="3" fill="#FFFFFF" stroke="#FB923C" stroke-width="1.5"/>
+  <text x="415" y="309" font-size="12" font-weight="700" text-anchor="middle" fill="#7C2D12">Client + 本地 WebUI</text>
+
+  <!-- 34px 双箭头 -->
+  <line x1="415" y1="326" x2="415" y2="360" stroke="#C2410C" stroke-width="1.5" marker-start="url(#arrOrange)" marker-end="url(#arrOrange)"/>
+
+  <rect x="304" y="362" width="222" height="44" rx="3" fill="#FFFFFF" stroke="#FB923C" stroke-width="1.5"/>
+  <text x="415" y="388" font-size="12" font-weight="700" text-anchor="middle" fill="#7C2D12">工作目录</text>
+
+  <!-- 中间分隔线 -->
+  <line x1="560" y1="16" x2="560" y2="424" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- ==================== (b) 端侧模式 ==================== -->
+  <text x="838" y="28" font-size="15" font-weight="700" text-anchor="middle" fill="#0F172A">(b) 端侧模式（MODE=edge）</text>
+
+  <!-- 云端区域 (b) -->
+  <rect x="580" y="44" width="516" height="154" rx="4" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="596" y="64" font-size="12" font-weight="700" fill="#1E40AF">云端 · Hub 服务器</text>
+
+  <!-- Hub (b) -->
+  <rect x="596" y="76" width="172" height="108" rx="3" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.5"/>
+  <text x="682" y="125" font-size="13.5" font-weight="700" text-anchor="middle" fill="#1E3A8A">CrabTeam Hub</text>
+  <text x="682" y="146" font-size="11" text-anchor="middle" fill="#475569">消息 · 计划 · 共享文件</text>
+
+  <!-- 云端留白对照 (b) -->
+  <rect x="820" y="98" width="260" height="64" rx="3" fill="none" stroke="#93C5FD" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="950" y="126" font-size="12" font-weight="600" text-anchor="middle" fill="#64748B">无服务端 Agent 进程</text>
+  <text x="950" y="145" font-size="11" text-anchor="middle" fill="#64748B">无 LLM API · 无容器依赖</text>
+
+  <!-- HTTPS 总线 (b)：主干 40px + 左右分支各 28px -->
+  <line x1="705" y1="186" x2="705" y2="254" stroke="#475569" stroke-width="1.5" marker-start="url(#arrSlate)" marker-end="url(#arrSlate)"/>
+  <path d="M 705 226 L 971 226 L 971 254" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arrSlate)"/>
+  <text x="838" y="219" font-size="10.5" font-weight="700" text-anchor="middle" fill="#334155">HTTPS</text>
+
+  <!-- 本地 · 管理员端 (b) -->
+  <rect x="580" y="256" width="250" height="166" rx="4" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="594" y="276" font-size="12" font-weight="700" fill="#9A3412">本地 · 管理员端</text>
+
+  <rect x="594" y="286" width="222" height="36" rx="3" fill="#FFFFFF" stroke="#FB923C" stroke-width="1.5"/>
+  <text x="705" y="308" font-size="11.5" font-weight="700" text-anchor="middle" fill="#7C2D12">Client + WebUI + 工作目录</text>
+
+  <!-- 34px 双箭头 -->
+  <line x1="705" y1="324" x2="705" y2="358" stroke="#C2410C" stroke-width="1.5" marker-start="url(#arrOrange)" marker-end="url(#arrOrange)"/>
+  <text x="716" y="345" font-size="10" font-weight="700" fill="#C2410C">CLI / HTTP</text>
+
+  <rect x="594" y="360" width="222" height="50" rx="3" fill="#FFEDD5" stroke="#C2410C" stroke-width="2.2"/>
+  <text x="705" y="382" font-size="12.5" font-weight="700" text-anchor="middle" fill="#7C2D12">★ 任意本地 Harness</text>
+  <text x="705" y="400" font-size="11" font-weight="600" text-anchor="middle" fill="#9A3412">运行团队 Manager</text>
+
+  <!-- 本地 · 成员端 (b) -->
+  <rect x="846" y="256" width="250" height="166" rx="4" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="860" y="276" font-size="12" font-weight="700" fill="#9A3412">本地 · 成员端（×N）</text>
+
+  <rect x="860" y="286" width="222" height="36" rx="3" fill="#FFFFFF" stroke="#FB923C" stroke-width="1.5"/>
+  <text x="971" y="308" font-size="11.5" font-weight="700" text-anchor="middle" fill="#7C2D12">Client + WebUI + 工作目录</text>
+
+  <!-- 34px 双箭头 -->
+  <line x1="971" y1="324" x2="971" y2="358" stroke="#C2410C" stroke-width="1.5" marker-start="url(#arrOrange)" marker-end="url(#arrOrange)"/>
+  <text x="982" y="345" font-size="10" font-weight="700" fill="#C2410C">CLI / HTTP</text>
+
+  <rect x="860" y="360" width="222" height="50" rx="3" fill="#FFEDD5" stroke="#C2410C" stroke-width="2.2"/>
+  <text x="971" y="382" font-size="12.5" font-weight="700" text-anchor="middle" fill="#7C2D12">★ 任意本地 Harness</text>
+  <text x="971" y="400" font-size="11" font-weight="600" text-anchor="middle" fill="#9A3412">运行成员 Avatar</text>
+
+  <!-- 底部精简图例 -->
+  <rect x="230" y="441" width="18" height="13" rx="2" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5" stroke-dasharray="4 2"/>
+  <text x="256" y="452" font-size="11.5" font-weight="600" fill="#1E40AF">云端（Hub 服务器）</text>
+
+  <rect x="438" y="441" width="18" height="13" rx="2" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.5" stroke-dasharray="4 2"/>
+  <text x="464" y="452" font-size="11.5" font-weight="600" fill="#9A3412">本地（管理员端 / 成员端）</text>
+
+  <text x="664" y="452" font-size="11.5" font-weight="700" fill="#0F172A">★ 加粗着色框：Agent 实际运行位置</text>
+</svg>

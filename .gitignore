@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+pnpm-workspace.yaml
+
+# Build & generated artifacts
+dist/
+build/
+coverage/
+*.tsbuildinfo
+client/webui.html
+hub/assets/download/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Runtime data, temp directories & logs
+.tmp/
+.tmp-*/
+.temp/
+tmp/
+temp/
+workspaces/
+dev_data/
+crabteam-client-data/
+*.sock
+*.pid
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

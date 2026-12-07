@@ -1,0 +1,68 @@
+paths:
+  manager:
+    /crabteam-agent/system/: rw
+    /crabteam-agent/system/skills/builtin/: r
+    /crabteam-agent/data/: r
+    /crabteam-private/: r
+    /crabteam-public/: rw
+  avatar:
+    /crabteam-agent/system/: rw
+    /crabteam-agent/system/skills/builtin/: r
+    /crabteam-agent/data/: r
+    /crabteam-private/: r
+    /crabteam-public/: r
+tools:
+  Read: { path: r }
+  Write: { path: w }
+  Edit: { path: w }
+  Glob: { path: r }
+  Grep: { path: r }
+  LS: { path: r }
+  Mkdir: { path: w }
+  Rm: { path: w }
+  Mv: { src: w, dst: w }
+  Cp: { src: r, dst: w }
+  SandboxImport: { from: r }
+  SandboxExport: { to: w }
+callers:
+  manager:
+    - Read
+    - Write
+    - Edit
+    - Glob
+    - Grep
+    - LS
+    - Mkdir
+    - Mv
+    - Rm
+    - Cp
+    - Bash
+    - BashStart
+    - BashPoll
+    - BashStop
+    - SandboxImport
+    - SandboxExport
+    - get_project
+    - list_messages
+    - send_message
+    - ask_questions
+    - ask_avatar
+    - notify_admin
+    - propose_plan
+    - submit_progress
+    - update_todo
+    - set_milestone_status
+  avatar:
+    - Read
+    - Write
+    - Edit
+    - Glob
+    - Grep
+    - LS
+    - Mkdir
+    - Mv
+    - Rm
+    - Cp
+    - get_project
+    - list_messages
+    - reply_message
