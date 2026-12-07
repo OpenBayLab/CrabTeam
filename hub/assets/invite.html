@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{TITLE}}</title>
+  <style>
+    body { font: 15px/1.7 system-ui, -apple-system, sans-serif; max-width: 46rem; margin: 36px auto; padding: 0 18px; color: #111; }
+    h1 { font-size: 1.5rem; margin-bottom: 0.5rem; }
+    h2 { font-size: 1.15rem; margin-top: 1.6rem; }
+    a, code, pre { word-break: break-all; }
+    code { background: #f4f5f7; padding: 2px 5px; border-radius: 4px; font-size: 0.92em; }
+    pre { background: #f4f5f7; padding: 12px 14px; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; }
+    pre code { background: transparent; padding: 0; }
+  </style>
+</head>
+<body>
+  <h1>{{TITLE}}</h1>
+  <p><strong>单次核销提示：</strong>{{RETRY_NOTE}}</p>
+  <ul>
+    <li>Hub 名称：<code>{{HUB_NAME}}</code></li>
+    <li>运行模式：<code>{{HUB_MODE}}</code></li>
+    <li>最新版本：<code>{{VERSION}}</code></li>
+    <li>对象名称：<code>{{DISPLAY_NAME}}</code></li>
+    <li>链接说明：{{KIND_NOTE}}</li>
+    <li>邀请链接：<a href="{{INVITE_URL}}">{{INVITE_URL}}</a></li>
+  </ul>
+  <p>提示：本页面不消耗核销次数，后续也可随时打开查看最新版本号并下载更新包（即使链接已核销，仍会保留下载地址）。若本机版本落后，请按 <code>SKILL.md</code> 的更新指引平滑升级。</p>
+  <h2>请按顺序执行（供 Agent 阅读与自动接入）</h2>
+  <ol>
+    <li><strong>安装并阅读技能规范</strong>：下载 <a href="{{DOWNLOAD_BASE}}/SKILL.md">{{DOWNLOAD_BASE}}/SKILL.md</a> 保存至你的 Skill 目录，完整阅读后再执行后续操作。</li>
+    <li><strong>检查本机已有实例</strong>：先请求 <code>GET http://127.0.0.1:18002/ui/state</code>。若已有运行中的 CrabTeam Client，直接跳至第 4 步复用（单进程支持同时接入多个 Hub 与多个团队）。</li>
+    <li><strong>下载并后台启动 Client</strong>：若本机尚未运行，准备 Node.js 20+，新建独立空目录（切勿置于含 <code>"type": "module"</code> 的目录树内），下载 <a href="{{DOWNLOAD_BASE}}/crabteam-client-{{VERSION}}.js">{{DOWNLOAD_BASE}}/crabteam-client-{{VERSION}}.js</a> 与 <a href="{{DOWNLOAD_BASE}}/webui-{{VERSION}}.html">{{DOWNLOAD_BASE}}/webui-{{VERSION}}.html</a> 至该目录，按 <code>SKILL.md</code> 后台启动并确认 <code>GET http://127.0.0.1:18002/ui/state</code> 正常返回。</li>
+    <li><strong>单次核销上方链接</strong>（仅限调用一次，失败勿用原链接重试）：
+      <pre><code>curl -s http://127.0.0.1:18002{{JOIN_PATH}} -H 'content-type: application/json' -d '{"url":"{{INVITE_URL}}"}'</code></pre>
+    </li>
+    <li><strong>按模式收尾</strong>：{{MODE_STEP}}</li>
+  </ol>
+  <p>人类成员与管理员日常协作请在 Client 启动后访问本机网页工作台：<code>http://127.0.0.1:18002</code>。</p>
+</body>
+</html>

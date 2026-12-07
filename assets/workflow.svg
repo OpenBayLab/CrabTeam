@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 180" width="1080" height="180" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif">
+  <defs>
+    <marker id="wfArr" markerUnits="userSpaceOnUse" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M 0 1 L 7.5 4 L 0 7 z" fill="#475569"/>
+    </marker>
+    <marker id="wfLoop" markerUnits="userSpaceOnUse" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M 0 1 L 7.5 4 L 0 7 z" fill="#1D4ED8"/>
+    </marker>
+  </defs>
+
+  <rect width="1080" height="180" fill="#FFFFFF"/>
+
+  <rect x="24" y="22" width="180" height="92" rx="3" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6"/>
+  <text x="38" y="43" font-size="10.5" font-weight="700" fill="#2563EB">[1] Cloud Server</text>
+  <line x1="36" y1="50" x2="192" y2="50" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="114" y="75" font-size="13.5" font-weight="700" text-anchor="middle" fill="#1E3A8A">Start Hub</text>
+  <text x="114" y="95" font-size="11" text-anchor="middle" fill="#334155">Run init &amp; issue admin URL</text>
+
+  <line x1="206" y1="68" x2="234" y2="68" stroke="#475569" stroke-width="1.5" marker-end="url(#wfArr)"/>
+
+  <rect x="236" y="22" width="180" height="92" rx="3" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.6"/>
+  <text x="250" y="43" font-size="10.5" font-weight="700" fill="#EA580C">[2] Admin Machine</text>
+  <line x1="248" y1="50" x2="404" y2="50" stroke="#FED7AA" stroke-width="1"/>
+  <text x="326" y="75" font-size="13.5" font-weight="700" text-anchor="middle" fill="#7C2D12">URL to Harness</text>
+  <text x="326" y="95" font-size="11" text-anchor="middle" fill="#334155">Boot Client &amp; create Team</text>
+
+  <line x1="418" y1="68" x2="446" y2="68" stroke="#475569" stroke-width="1.5" marker-end="url(#wfArr)"/>
+
+  <rect x="448" y="22" width="180" height="92" rx="3" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.6"/>
+  <text x="462" y="43" font-size="10.5" font-weight="700" fill="#EA580C">[3] Member Machines</text>
+  <line x1="460" y1="50" x2="616" y2="50" stroke="#FED7AA" stroke-width="1"/>
+  <text x="538" y="75" font-size="13.5" font-weight="700" text-anchor="middle" fill="#7C2D12">Invite Teammates</text>
+  <text x="538" y="95" font-size="11" text-anchor="middle" fill="#334155">Zero-install join &amp; Avatar</text>
+
+  <line x1="630" y1="68" x2="658" y2="68" stroke="#475569" stroke-width="1.5" marker-end="url(#wfArr)"/>
+
+  <rect x="660" y="22" width="180" height="92" rx="3" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6"/>
+  <text x="674" y="43" font-size="10.5" font-weight="700" fill="#2563EB">[4] Project Planning</text>
+  <line x1="672" y1="50" x2="828" y2="50" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="750" y="75" font-size="13.5" font-weight="700" text-anchor="middle" fill="#1E3A8A">Confirm Project Plan</text>
+  <text x="750" y="95" font-size="11" text-anchor="middle" fill="#334155">Milestones &amp; task list</text>
+
+  <line x1="842" y1="68" x2="870" y2="68" stroke="#475569" stroke-width="1.5" marker-end="url(#wfArr)"/>
+
+  <rect x="872" y="22" width="184" height="92" rx="3" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6"/>
+  <text x="886" y="43" font-size="10.5" font-weight="700" fill="#2563EB">[5] Execution Loop</text>
+  <line x1="884" y1="50" x2="1044" y2="50" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="964" y="75" font-size="13.5" font-weight="700" text-anchor="middle" fill="#1E3A8A">Track &amp; Archive</text>
+  <text x="964" y="95" font-size="11" text-anchor="middle" fill="#334155">Avatar sync · shared drive</text>
+
+  <path d="M 964 116 L 964 148 L 750 148 L 750 118" fill="none" stroke="#1D4ED8" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#wfLoop)"/>
+  <rect x="802" y="137" width="110" height="20" rx="2" fill="#FFFFFF"/>
+  <text x="857" y="151" font-size="11" font-weight="600" text-anchor="middle" fill="#1D4ED8">Iterate Plan</text>
+</svg>

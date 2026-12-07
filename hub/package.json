@@ -1,0 +1,33 @@
+{
+  "name": "crabteam-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync-client": "node scripts/sync-client.mjs",
+    "dev": "pnpm --dir ../webui run build && (pnpm --dir ../webui run watch & pid=$!; trap 'kill $pid 2>/dev/null || true' EXIT INT TERM; tsx watch src/cli.ts start)",
+    "cli": "tsx src/cli.ts",
+    "build": "pnpm --dir ../webui run build && pnpm run sync-client && pnpm --dir ../agent run typecheck && tsc --noEmit && rm -rf dist && esbuild src/cli.ts --bundle --platform=node --format=esm --target=node20 --banner:js='import { createRequire } from \"node:module\"; const require = createRequire(import.meta.url);' --outfile=dist/cli.mjs && pnpm --dir ../agent run bundle && cp -r assets dist/assets && cp .env.example dist/.env.example",
+    "test": "vitest run",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "yaml": "^2.8.1",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.1",
+    "@types/node": "^22.19.1",
+    "esbuild": "^0.28.2",
+    "eslint": "^9.39.1",
+    "globals": "^16.4.0",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.46.3",
+    "vitest": "^3.2.4"
+  }
+}

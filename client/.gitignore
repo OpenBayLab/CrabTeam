@@ -1,0 +1,5 @@
+webui.html
+crabteam-client-data/
+node_modules/
+.tmp-*/
+pnpm-lock.yaml

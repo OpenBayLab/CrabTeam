@@ -1,0 +1,87 @@
+import { createHash } from "node:crypto";
+import { afterEach, describe, expect, it } from "vitest";
+import type { Conversation } from "../shared/schemas/index.js";
+import { FormalFileSchema } from "../shared/schemas/index.js";
+import { createStore } from "../store/index.js";
+import { makeTempDir, removeTempDir } from "../../tests/temp-dir.js";
+import type { Actor } from "../team/index.js";
+import { createFiles } from "./index.js";
+
+const dirs: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(dirs.splice(0).map((dir) => removeTempDir(dir)));
+});
+
+const conv: Conversation = {
+  conversation_id: "tm_aabbccddeeff.abcd1234",
+  team_id: "tm_aabbccddeeff",
+  type: "group",
+  participants: [
+    { kind: "member", member_id: "usr_a" },
+    { kind: "member", member_id: "usr_b" },
+    { kind: "manager", member_id: null },
+  ],
+  readonly_viewers: [],
+  closed: false,
+};
+
+const admin: Actor = { user_id: "usr_a", display_name: "管理员", is_admin: true, team_id: null };
+const member: Actor = { user_id: "usr_b", display_name: "B", is_admin: false, team_id: conv.team_id };
+const stranger: Actor = { user_id: "usr_c", display_name: "C", is_admin: false, team_id: null };
+
+function setup() {
+  return makeTempDir("files-").then((dir) => {
+    dirs.push(dir);
+    const store = createStore(dir);
+    const files = createFiles(store, {
+      maxBytes: 1024,
+      getConversation: async () => conv,
+      ensureAdmin: async (actor) => {
+        if (actor.user_id !== admin.user_id) throw Object.assign(new Error("无权操作"), { code: "forbidden" });
+      },
+      memberIds: async () => [admin.user_id, member.user_id],
+      publish: () => undefined,
+    });
+    return { store, files };
+  });
+}
+
+describe("files", () => {
+  it("流式写入 sha256 正确，绑定后不能再次绑定", async () => {
+    const { store, files } = await setup();
+    const body = Buffer.from("hello");
+    const saved = await files.save(member, conv.conversation_id, "note.md", [body]);
+    expect(saved.sha256).toBe(createHash("sha256").update(body).digest("hex"));
+    expect(saved.size).toBe(body.length);
+    const stored = await store.readBinary(`teams/${conv.team_id}/${saved.staging_path}`);
+    expect(stored.equals(body)).toBe(true);
+    const renamed = await files.save(member, conv.conversation_id, "note.md", [Buffer.from("two")]);
+    expect(renamed.name).toBe("note (1).md");
+    const claimed = await files.claim(member, conv, [saved.file_id], "msg_1");
+    expect(claimed[0]?.message_id).toBe("msg_1");
+    await expect(files.claim(member, conv, [saved.file_id], "msg_2")).rejects.toMatchObject({ message: "文件已发送" });
+    const again = await store.readBinary(`teams/${conv.team_id}/${saved.staging_path}`);
+    expect(again.equals(body)).toBe(true);
+  });
+
+  it("复制到正式区记录来源，越界路径和无权读取被拒绝", async () => {
+    const { store, files } = await setup();
+    const saved = await files.save(member, conv.conversation_id, "note.md", [Buffer.from("body")]);
+    await files.claim(member, conv, [saved.file_id], "msg_1");
+    await expect(files.read(stranger, saved.file_id)).rejects.toMatchObject({ code: "forbidden" });
+    expect(await files.info(member, saved.file_id)).toEqual({ name: "note.md" });
+    await expect(files.uploadDrive(admin, conv.team_id, "../secret", [Buffer.from("x")])).rejects.toMatchObject({ message: "路径无效" });
+    const copied = await files.copyToFormal(admin, conv.team_id, saved.file_id, "交付物/note.md");
+    expect(copied.path).toBe("交付物/note.md");
+    const formal = await store.readJson(`teams/${conv.team_id}/formal.json`, FormalFileSchema);
+    expect(formal.files["交付物/note.md"]).toMatchObject({
+      file_id: saved.file_id,
+      message_id: "msg_1",
+      by: "manager",
+      uploader: member.user_id,
+    });
+    expect((await store.readBinary(`teams/${conv.team_id}/formal/交付物/note.md`)).toString()).toBe("body");
+    expect((await store.readBinary(`teams/${conv.team_id}/${saved.staging_path}`)).toString()).toBe("body");
+  });
+});
