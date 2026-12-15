@@ -390,4 +390,66 @@ describe("loop", () => {
     expect(seenSys[1]).toContain("简体中文（zh-CN）");
     expect(JSON.parse(seenUsers[1]).language).toBe("zh-CN");
   });
+
+  it("拒绝工具参数中伪造的跨团队 team_id", async () => {
+    const root = await makeRoot();
+    const wakes = createWakes(root);
+    let step = 0;
+    const forwarded: Record<string, unknown>[] = [];
+    let blockedError = "";
+
+    const llm: Llm = {
+      async complete(messages) {
+        step += 1;
+        if (step === 1) {
+          return {
+            role: "assistant",
+            content: null,
+            refusal: null,
+            tool_calls: [{
+              id: "c_cross",
+              type: "function",
+              function: {
+                name: "Read",
+                arguments: JSON.stringify({ team_id: "tm_other", path: "/crabteam-agent/data/secret.md" }),
+              },
+            }],
+          };
+        }
+        const lastTool = messages.filter((m) => m.role === "tool").at(-1);
+        blockedError = String(lastTool?.content ?? "");
+        return { role: "assistant", content: "结束", refusal: null };
+      },
+    };
+
+    const loop = createLoop({
+      root,
+      llm,
+      wakes,
+      config: {
+        llm_url: "http://127.0.0.1",
+        llm_key: "k",
+        llm_model: "m",
+        llm_concurrency: 1,
+        max_steps: 4,
+        backoff_base_seconds: 1,
+        compact_threshold_chars: 50_000,
+      },
+      link: {
+        async callHub(cmd) {
+          if (cmd.cmd === "context.team") return { utc_offset: 0, members: [], conversations: [] };
+          if (cmd.cmd === "manager.pending") return { items: [], last_time_wake_at: null };
+          if (cmd.cmd === "tool.call") {
+            const args = cmd.args as { team_id?: string };
+            if (args.team_id === "tm_other") forwarded.push(cmd);
+          }
+          return { ok: true, result: { entries: [] } };
+        },
+      },
+    });
+
+    await loop.run(managerAgent, [makeWake("w_cross")]);
+    expect(forwarded).toHaveLength(0);
+    expect(blockedError).toContain("team_id 不匹配");
+  });
 });

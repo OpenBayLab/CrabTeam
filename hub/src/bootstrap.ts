@@ -91,6 +91,7 @@ function sandboxFiles(files: FilesModule, team: TeamModule): SandboxFiles {
         const slash = rel.indexOf("/");
         const conversationId = slash > 0 ? rel.slice(0, slash) : "";
         const name = slash > 0 ? rel.slice(slash + 1) : "";
+        if (!conversationId.startsWith(`${teamId}.`)) throw new Error("会话不属于该 team");
         const listed = await files.list(who, conversationId, "manager");
         const found = listed.find((item) => item.name === name);
         if (!found) throw new Error("没有这个文件");
@@ -159,6 +160,9 @@ export function createServices(store: Store, opts?: {
     },
     revokeMember: (userId, teamId) => auth.revokeMember(userId, teamId),
     eraseTeam: (teamId) => auth.eraseTeam(teamId),
+    issueInvite: (teamId, displayName) => auth.issueInviteCode(teamId, displayName),
+    revokeInvite: (teamId, inviteId) => auth.revokeInvite(teamId, inviteId),
+    hasPendingInvite: (teamId, displayName) => auth.hasPendingInvite(teamId, displayName),
     onTeamCreated: (created) => agentlinkRef.current?.notifyManagerSetup(created.team_id, created.owner_id) ?? Promise.resolve(),
     provision: cloud ? async (teamId) => {
       const sandbox = sandboxRef.current;
@@ -186,6 +190,7 @@ export function createServices(store: Store, opts?: {
     getConversation: (conversationId) => team.getConversation(conversationId),
     ensureAdmin: (actor, teamId) => team.assertAdmin(actor, teamId),
     memberIds: async (teamId) => (await team.roster()).find((item) => item.team_id === teamId)?.user_ids ?? [],
+    avatarOf: (teamId, userId) => team.avatarOf(teamId, userId),
     publish: (userIds, item) => event.publish(userIds, item),
   });
   const message = createMessage(store, {

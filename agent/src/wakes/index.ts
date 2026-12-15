@@ -8,7 +8,7 @@ export interface Wake {
   owner_id: string;
   agent_type: "manager" | "avatar";
   due_at: number;
-  source: "setup" | "message" | "time" | "schedule" | "test";
+  source: "setup" | "message" | "time" | "schedule" | "test" | "todo_brief";
   ref: Record<string, unknown>;
 }
 
@@ -89,6 +89,13 @@ export function createWakes(root: string) {
         const wakes = await load();
         if (input.source === "setup") {
           const found = wakes.find((item) => item.agent_id === input.agent_id && item.source === "setup");
+          if (found) return found;
+        }
+        // 运行中的 todo_brief 在本轮结束前仍留在 wakes.json，仅按相同版本签名幂等复用，确保运行期新版本变更生成新 wake_id 进入 follow-up 队列
+        if (input.source === "todo_brief" && typeof input.ref.sig === "string" && input.ref.sig) {
+          const found = wakes.find((item) => (
+            item.agent_id === input.agent_id && item.source === "todo_brief" && item.ref.sig === input.ref.sig
+          ));
           if (found) return found;
         }
         const row: Wake = {

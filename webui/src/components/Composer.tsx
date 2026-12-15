@@ -4,9 +4,8 @@ import { mentionItems } from "../derive";
 import { useI18n } from "../i18n";
 import type { Conversation, Team } from "../types";
 import { ActIcon, useBusy } from "../wait";
-import { Face } from "./Face";
 
-export type ComposerHandle = { hideMentions: () => void };
+export type ComposerHandle = { hideMentions: () => boolean };
 
 export const Composer = forwardRef<ComposerHandle, {
   hidden: boolean;
@@ -25,8 +24,16 @@ export const Composer = forwardRef<ComposerHandle, {
   const box = useRef<HTMLTextAreaElement>(null);
   const cursorWanted = useRef<number | null>(null);
   const form = useRef<HTMLFormElement>(null);
+  const openRef = useRef(false);
 
-  useImperativeHandle(ref, () => ({ hideMentions: () => setForcedHide(true) }), []);
+  useImperativeHandle(ref, () => ({
+    hideMentions: () => {
+      if (!openRef.current) return false;
+      openRef.current = false;
+      setForcedHide(true);
+      return true;
+    },
+  }), []);
 
   useEffect(() => {
     if (cursorWanted.current == null || !box.current) return;
@@ -45,6 +52,7 @@ export const Composer = forwardRef<ComposerHandle, {
     if (sel !== 0) setSel(0);
   }
   const items = !hidden && !forcedHide && team && conv?.type === "group" && match ? mentionItems(team, conv, query) : [];
+  openRef.current = items.length > 0;
   const current = items.length ? Math.max(0, Math.min(sel, items.length - 1)) : 0;
   const canSend = !!(value.trim() || picked.length);
 
@@ -98,8 +106,8 @@ export const Composer = forwardRef<ComposerHandle, {
             onMouseDown={(ev) => ev.preventDefault()}
             onClick={() => insert(item)}
           >
-            <Face id={item.id} name={item.label} size="md" />
             <span>{item.label}</span>
+            {item.id === "manager" ? <i className="ai" aria-hidden="true">AI</i> : null}
           </button>
         ))}
       </div>
@@ -141,7 +149,12 @@ export const Composer = forwardRef<ComposerHandle, {
             insert(items[current]);
             return;
           }
-          if (ev.key === "Escape") setForcedHide(true);
+          if (open && ev.key === "Escape") {
+            ev.stopPropagation();
+            openRef.current = false;
+            setForcedHide(true);
+            return;
+          }
           if (ev.key === "Enter" && !ev.shiftKey) {
             ev.preventDefault();
             if (!send.on && canSend) form.current?.requestSubmit();

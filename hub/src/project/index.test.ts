@@ -18,7 +18,7 @@ function planBody(patch: Partial<PlanBody> = {}): PlanBody {
     name: "产品发布",
     description: "发布",
     final_deadline: Date.parse("2026-11-25T18:00:00.000Z"),
-    required_deliverables: [{ id: "D1", name: "报告", description: "覆盖竞品", acceptance: "含对比" }],
+    required_deliverables: [{ id: "D1", name: "报告", description: "覆盖竞品并含对比" }],
     optional_deliverables: [],
     milestones: [
       { id: "M1", title: "调研", description: "", deadline: Date.parse("2026-11-05T18:00:00.000Z"), deliverable_ids: ["D1"], depends_on: [] },
@@ -166,5 +166,97 @@ describe("project", () => {
     expect(dmMessages.some((item) => item.kind === "plan_confirm")).toBe(true);
     expect(groupMessages.some((item) => item.text === "计划书 v1 已生效，项目正式启动")).toBe(true);
     expect(dmMessages.some((item) => item.text === "全部 milestone 已完成，请管理员验收")).toBe(true);
+  });
+
+  it("任务书版本按实质变更递增，支持标题要求修改、按人回执与手动重生成", async () => {
+    const { project, team, teamId } = await setup();
+    await team.addMember(teamId, { user_id: "usr_b", display_name: "成员B" });
+    const member: Actor = { user_id: "usr_b", display_name: "成员B", is_admin: false, team_id: teamId };
+
+    const draft = await project.submitDraft(admin, teamId, planBody({
+      members: [
+        { member_id: admin.user_id, role: "评审", takes_tasks: true, notes: "" },
+        { member_id: member.user_id, role: "执行", takes_tasks: true, notes: "" },
+      ],
+    }));
+    await project.confirmDraft(admin, teamId, draft.draft_id);
+
+    await project.putProgress(admin, teamId, {
+      base_version: 0,
+      trigger: "new_plan",
+      milestone_states: { M1: "active", M2: "pending", M3: "pending" },
+      todos: [
+        { ...todo("T1", "M1"), assignee: member.user_id, title: "初版任务", requirements: "初版要求" },
+        { ...todo("T2", "M1"), assignee: admin.user_id, title: "管理员任务", requirements: "审核框架" },
+      ],
+    });
+
+    const memberPending1 = await project.pendingBriefs(teamId, member.user_id);
+    expect(memberPending1).toMatchObject([{ todo_id: "T1", rev: 1, reason: "assigned", title: "初版任务", requirements: "初版要求" }]);
+    const adminPending1 = await project.pendingBriefs(teamId, admin.user_id);
+    expect(adminPending1).toMatchObject([{ todo_id: "T2", rev: 1, reason: "assigned", title: "管理员任务" }]);
+
+    await project.ackBriefs(teamId, member.user_id, { T1: 1 });
+    expect(await project.pendingBriefs(teamId, member.user_id)).toEqual([]);
+    expect(await project.pendingBriefs(teamId, admin.user_id)).toHaveLength(1);
+
+    await project.patchTodo(admin, teamId, "T1", { check_at: Date.parse("2026-11-05T15:00:00.000Z") });
+    expect(await project.pendingBriefs(teamId, member.user_id)).toEqual([]);
+
+    const edited = await project.patchTodo(admin, teamId, "T1", { title: "二版任务", requirements: "增加基准对比" });
+    expect(edited.title).toBe("二版任务");
+    expect(edited.requirements).toBe("增加基准对比");
+    const memberPending2 = await project.pendingBriefs(teamId, member.user_id);
+    expect(memberPending2).toMatchObject([{ todo_id: "T1", rev: 2, reason: "updated", title: "二版任务", requirements: "增加基准对比" }]);
+    await project.ackBriefs(teamId, member.user_id, { T1: 2 });
+
+    await project.patchTodo(admin, teamId, "T1", { status: "submitted" });
+    expect(await project.pendingBriefs(teamId, member.user_id)).toEqual([]);
+
+    await project.patchTodo(admin, teamId, "T1", { status: "rejected", note: "缺少消融实验" });
+    expect(await project.pendingBriefs(teamId, member.user_id)).toMatchObject([{ todo_id: "T1", rev: 3, reason: "rejected" }]);
+    await project.ackBriefs(teamId, member.user_id, { T1: 3 });
+
+    await expect(project.requestBrief(member, teamId, "T1")).rejects.toMatchObject({ message: "avatar 未开启" });
+    await team.setAgentEnabled(member, teamId, true);
+    const manual = await project.requestBrief(member, teamId, "T1");
+    expect(manual).toEqual({ todo_id: "T1", rev: 4 });
+    expect(await project.pendingBriefs(teamId, member.user_id)).toMatchObject([{ todo_id: "T1", rev: 4, reason: "manual" }]);
+
+    await expect(project.requestBrief(member, teamId, "T2")).rejects.toMatchObject({ code: "forbidden" });
+
+    await project.patchTodo(admin, teamId, "T1", { assignee: admin.user_id });
+    expect(await project.pendingBriefs(teamId, member.user_id)).toEqual([]);
+    const adminPendingAfterReassign = await project.pendingBriefs(teamId, admin.user_id);
+    expect(adminPendingAfterReassign.find((item) => item.todo_id === "T1")).toMatchObject({ todo_id: "T1", rev: 5, reason: "assigned" });
+
+    await team.setAgentEnabled(admin, teamId, true);
+    await project.patchTodo(admin, teamId, "T1", { status: "done", note: "验收通过" });
+    await expect(project.requestBrief(admin, teamId, "T1")).rejects.toMatchObject({ message: "当前 TODO 状态无需生成任务书" });
+
+    await expect(project.patchTodo(admin, teamId, "T2", { requirements: "约".repeat(201) })).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(project.patchTodo(admin, teamId, "T2", { requirements: "r".repeat(401) })).rejects.toMatchObject({ code: "invalid_request" });
+    const bounded = await project.patchTodo(admin, teamId, "T2", { requirements: "约".repeat(200) });
+    expect(bounded.requirements.length).toBe(200);
+    await expect(project.submitDraft(admin, teamId, planBody({
+      required_deliverables: [{ id: "D1", name: "报告", description: "详".repeat(201) }],
+    }))).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(project.submitDraft(admin, teamId, planBody({
+      optional_deliverables: [{ id: "D2", name: "附录", description: "d".repeat(401) }],
+    }))).rejects.toMatchObject({ code: "invalid_request" });
+    const okDraft = await project.submitDraft(admin, teamId, planBody({
+      required_deliverables: [{ id: "D1", name: "报告", description: "详".repeat(200) }],
+    }));
+    expect(okDraft.required_deliverables[0].description.length).toBe(200);
+    await project.setMilestoneStatus(admin, teamId, "M1", "done");
+    await expect(project.putProgress(admin, teamId, {
+      base_version: 1,
+      trigger: "milestone_done",
+      milestone_states: { M1: "done", M2: "active", M3: "pending" },
+      todos: [
+        ...(await project.get(admin, teamId)).progress!.todos,
+        { ...todo("T3", "M2"), assignee: member.user_id, title: "过长需求", requirements: "约".repeat(201) },
+      ],
+    })).rejects.toMatchObject({ code: "invalid_request" });
   });
 });

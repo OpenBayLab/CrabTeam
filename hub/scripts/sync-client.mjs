@@ -8,7 +8,7 @@ const clientDir = path.resolve(hubRoot, "../client");
 const downloadDir = path.join(hubRoot, "assets", "download");
 const pkg = JSON.parse(await readFile(path.join(hubRoot, "package.json"), "utf8"));
 const version = pkg.version;
-if (!/^\d+\.\d+\.\d+$/.test(version)) {
+if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version)) {
   console.error(`package.json version 无效: ${version}`);
   process.exit(1);
 }

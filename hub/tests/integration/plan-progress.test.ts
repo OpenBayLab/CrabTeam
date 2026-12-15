@@ -36,7 +36,7 @@ function planOf(adminId: string, memberId: string, changeNote: string) {
     name: "产品发布",
     description: "发布",
     final_deadline: "2026-11-25 18:00:00",
-    required_deliverables: [{ id: "D1", name: "报告", description: "覆盖竞品", acceptance: "含对比" }],
+    required_deliverables: [{ id: "D1", name: "报告", description: "覆盖竞品并含对比" }],
     optional_deliverables: [],
     milestones: [
       { id: "M1", title: "调研", description: "", deadline: "2026-11-05 18:00:00", deliverable_ids: ["D1"], depends_on: [] },

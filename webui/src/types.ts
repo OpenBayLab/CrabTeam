@@ -7,6 +7,12 @@ export type Member = {
   is_admin?: boolean;
 };
 
+export type PendingInvite = {
+  invite_id: string;
+  display_name: string;
+  created_at?: string;
+};
+
 export type Participant = {
   kind: string;
   member_id?: string | null;
@@ -19,6 +25,7 @@ export type Conversation = {
   last_seq?: number;
   read_seq?: number;
   local_unread?: number;
+  open_cards?: number;
   readonly?: boolean;
   closed?: boolean;
 };
@@ -56,6 +63,7 @@ export type Team = {
   utc_offset: number;
   language?: TeamLanguage;
   members?: Member[];
+  invites?: PendingInvite[];
   former_members?: Member[];
   conversations?: Conversation[];
   avatar?: AvatarState;
@@ -124,7 +132,6 @@ export type Deliverable = {
   id?: string;
   name: string;
   description?: string;
-  acceptance?: string;
 };
 
 export type Milestone = {
@@ -174,12 +181,19 @@ export type ProgressDoc = {
   todos?: Todo[];
 };
 
+export type LocalBrief = {
+  version: number;
+  local_path: string;
+  prompt: string;
+};
+
 export type ProjectView = {
   team_id?: string;
   name?: string;
   status?: string;
   plan: PlanDoc | null;
   progress: ProgressDoc | null;
+  local_briefs?: Record<string, LocalBrief>;
 };
 
 export type DriveSource = {

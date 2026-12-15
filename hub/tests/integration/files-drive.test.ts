@@ -50,7 +50,7 @@ describe("files drive", () => {
     const dir = await makeTempDir("files-drive-");
     const held: { server?: Server; dir: string } = { dir };
     cleanup.push(held);
-    const started = await bootEdgeHub(dir, { now: () => 1_700_000_000_000 });
+    const started = await bootEdgeHub(dir, { now: () => 1_700_000_000_000, max_upload_mb: 1 });
     held.server = started.server;
     const port = started.port;
     const bound = await json(port, "/v1/bind", { method: "POST", body: { code: (await started.auth.createAdmin("管理员")).code } });
@@ -125,5 +125,20 @@ describe("files drive", () => {
     expect(entry?.source?.by).toBe("manager");
     const formal = await bytes(port, `/v1/teams/${teamId}/drive/file?path=${encodeURIComponent("交付物/note.md")}`, { token: otherToken });
     expect(formal.body.equals(payload)).toBe(true);
+
+    const tooBig = await fetch(`http://127.0.0.1:${port}/v1/conversations/${groupId}/files?name=big.bin`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${memberToken}` },
+      body: new Uint8Array(Buffer.alloc(1_200_000, 1)),
+    });
+    expect(tooBig.status).toBe(400);
+    expect(tooBig.headers.get("connection")).toBe("close");
+    await tooBig.text();
+    const afterBig = await json(port, `/v1/conversations/${groupId}/messages`, {
+      method: "POST",
+      token: memberToken,
+      body: { text: "超限拒收后连接池仍可正常发送 POST" },
+    });
+    expect(afterBig.status).toBe(200);
   });
 });

@@ -41,6 +41,7 @@ function setup() {
         if (actor.user_id !== admin.user_id) throw Object.assign(new Error("无权操作"), { code: "forbidden" });
       },
       memberIds: async () => [admin.user_id, member.user_id],
+      avatarOf: async (_teamId, userId) => userId === member.user_id ? { enabled: true, display_name: "B" } : null,
       publish: () => undefined,
     });
     return { store, files };
@@ -83,5 +84,28 @@ describe("files", () => {
     });
     expect((await store.readBinary(`teams/${conv.team_id}/formal/交付物/note.md`)).toString()).toBe("body");
     expect((await store.readBinary(`teams/${conv.team_id}/${saved.staging_path}`)).toString()).toBe("body");
+  });
+
+  it("支持含百分号文件名，拒绝空白名、文件充当父目录、跨团队探测及未发送暂存文件越权读取", async () => {
+    const { store, files } = await setup();
+    const pct = await files.save(member, conv.conversation_id, "accuracy_95%.csv", [Buffer.from("95%")]);
+    expect(pct.name).toBe("accuracy_95%.csv");
+    await expect(files.save(member, conv.conversation_id, "   ", [Buffer.from("x")])).rejects.toMatchObject({ message: "文件名无效" });
+    await expect(files.read(admin, pct.file_id, "manager")).rejects.toMatchObject({ code: "forbidden" });
+    await expect(files.copyToFormal(admin, conv.team_id, pct.file_id, "unsent.csv")).rejects.toMatchObject({ code: "forbidden" });
+    await files.claim(member, conv, [pct.file_id], "msg_pct");
+    await expect(files.read(member, pct.file_id, undefined, "tm_ffffffffffff")).rejects.toMatchObject({ code: "not_found" });
+
+    await files.uploadDrive(admin, conv.team_id, "leaf.txt", [Buffer.from("leaf")], "manager");
+    await expect(files.uploadDrive(admin, conv.team_id, "leaf.txt/sub.txt", [Buffer.from("x")], "manager")).rejects.toMatchObject({
+      message: "父路径不是目录",
+    });
+    await expect(files.operateDrive(admin, conv.team_id, { op: "mkdir", path: "leaf.txt/dir" })).rejects.toMatchObject({
+      message: "父路径不是目录",
+    });
+    await expect(files.copyToFormal(admin, conv.team_id, pct.file_id, "leaf.txt/copy.csv")).rejects.toMatchObject({
+      message: "父路径不是目录",
+    });
+    expect(await store.listDir(`teams/${conv.team_id}/formal/.tmp`)).toEqual([]);
   });
 });

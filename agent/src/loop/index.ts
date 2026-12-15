@@ -56,6 +56,13 @@ function seqKeyOf(item: Record<string, unknown>): string {
   return id && seq > 0 ? `${id}:${seq}` : "";
 }
 
+function briefKeyOf(item: Record<string, unknown>): string {
+  if (item.type !== "todo_brief") return "";
+  const id = typeof item.todo_id === "string" ? item.todo_id : "";
+  const rev = typeof item.rev === "number" ? item.rev : 0;
+  return id && rev > 0 ? `${id}:${rev}` : "";
+}
+
 function seenSeqs(message: ChatMessage | undefined): Set<string> {
   const keys = new Set<string>();
   if (!message) return keys;
@@ -71,11 +78,44 @@ function seenSeqs(message: ChatMessage | undefined): Set<string> {
   return keys;
 }
 
+function seenBriefs(message: ChatMessage | undefined): Set<string> {
+  const keys = new Set<string>();
+  if (!message) return keys;
+  try {
+    const parsed = JSON.parse(contentOf(message)) as { crabteam_wake?: Record<string, unknown>[] };
+    for (const item of parsed.crabteam_wake ?? []) {
+      const key = briefKeyOf(item);
+      if (key) keys.add(key);
+    }
+  } catch {
+    return keys;
+  }
+  return keys;
+}
+
 function hasUnseen(pending: Record<string, unknown>[], seen: Set<string>): boolean {
   return pending.some((item) => {
     const key = seqKeyOf(item);
     return Boolean(key && !seen.has(key));
   });
+}
+
+function hasUnseenBriefs(briefs: Record<string, unknown>[], seen: Set<string>): boolean {
+  return briefs.some((item) => {
+    const key = briefKeyOf(item);
+    return Boolean(key && !seen.has(key));
+  });
+}
+
+function briefsMapOf(items: Record<string, unknown>[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const item of items) {
+    const id = typeof item.todo_id === "string" ? item.todo_id : "";
+    const rev = typeof item.rev === "number" ? item.rev : 0;
+    if (!id || rev <= 0) continue;
+    out[id] = Math.max(out[id] ?? 0, rev);
+  }
+  return out;
 }
 
 function asList(value: unknown): Record<string, unknown>[] {
@@ -220,6 +260,10 @@ export function createLoop(opts: {
       opts.onSchedule?.();
       return { ok: true, due_at: formatLocal(due, off) };
     }
+    const normalized = normalizeToolArgs(tool, args);
+    if (typeof normalized.team_id === "string" && normalized.team_id && normalized.team_id !== agent.team_id) {
+      return { ok: false, error: "team_id 不匹配" };
+    }
     try {
       return await opts.link.callHub({
         cmd: "tool.call",
@@ -228,7 +272,7 @@ export function createLoop(opts: {
         owner_id: agent.owner_id,
         agent_id: agent.agent_id,
         tool,
-        args: { team_id: agent.team_id, ...normalizeToolArgs(tool, args) },
+        args: { ...normalized, team_id: agent.team_id },
       });
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -282,20 +326,37 @@ export function createLoop(opts: {
     return entries.filter((item): item is SkillInfo => item !== null);
   }
 
+  function localWorkdirOf(result: Record<string, unknown>): string {
+    if (result.ok === false) return "";
+    const payload = result.result;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return "";
+    const dir = (payload as { local_workdir?: unknown }).local_workdir;
+    return typeof dir === "string" ? dir : "";
+  }
+
   async function loadSystemPrompt(agent: AgentRow, language: TeamLanguage): Promise<string> {
     const [personality, memory, skills] = await Promise.all([
       callTool(agent, "Read", { path: "/crabteam-agent/system/personality.md" }, 0, ""),
       callTool(agent, "Read", { path: "/crabteam-agent/system/memory.md" }, 0, ""),
       skillEntries(agent),
     ]);
-    return systemPrompt(agent.type, textOf(personality), textOf(memory), skills, language);
+    const localWorkdir = localWorkdirOf(personality) || localWorkdirOf(memory);
+    return systemPrompt(agent.type, textOf(personality), textOf(memory), skills, language, localWorkdir);
   }
 
   async function buildUser(
     agent: AgentRow,
     wakes: Wake[],
     excludeSeqs?: Set<string>,
-  ): Promise<{ user: ChatMessage; pending: Record<string, unknown>[]; offset: number; language: TeamLanguage; hasItems: boolean }> {
+    excludeBriefs?: Set<string>,
+  ): Promise<{
+    user: ChatMessage;
+    pending: Record<string, unknown>[];
+    briefs: Record<string, unknown>[];
+    offset: number;
+    language: TeamLanguage;
+    hasItems: boolean;
+  }> {
     const ctx = await opts.link.callHub({ cmd: "context.team", team_id: agent.team_id });
     const offset = typeof ctx.utc_offset === "number" ? ctx.utc_offset : 0;
     const language: TeamLanguage = ctx.language === "zh-CN" ? "zh-CN" : "en";
@@ -310,10 +371,18 @@ export function createLoop(opts: {
           return !key || !excludeSeqs.has(key);
         })
         : allPending;
-      const extras = wakes.filter((item) => item.source !== "message").map(extraOf);
-      const wakeItems = [...pending, ...extras];
+      const allBriefs = asList(pendingRaw.todo_briefs);
+      const briefs = excludeBriefs
+        ? allBriefs.filter((item) => {
+          const key = briefKeyOf(item);
+          return !key || !excludeBriefs.has(key);
+        })
+        : allBriefs;
+      const extras = wakes.filter((item) => item.source !== "message" && item.source !== "todo_brief").map(extraOf);
+      const wakeItems = [...pending, ...briefs, ...extras];
       return {
         pending,
+        briefs,
         offset,
         language,
         hasItems: wakeItems.length > 0,
@@ -334,14 +403,29 @@ export function createLoop(opts: {
         },
       };
     }
+    const avatarPending = await opts.link.callHub({
+      cmd: "avatar.pending",
+      team_id: agent.team_id,
+      owner_id: agent.owner_id,
+    }).catch(() => ({ todo_briefs: [], self_conversation_id: "", manager_dm_id: "" }));
+    const allBriefs = asList(avatarPending.todo_briefs);
+    const briefs = excludeBriefs
+      ? allBriefs.filter((item) => {
+        const key = briefKeyOf(item);
+        return !key || !excludeBriefs.has(key);
+      })
+      : allBriefs;
+    const selfConvId = typeof avatarPending.self_conversation_id === "string" ? avatarPending.self_conversation_id : "";
+    const managerDmId = typeof avatarPending.manager_dm_id === "string" ? avatarPending.manager_dm_id : "";
     const items = wakes.flatMap((item) => {
       const raw = item.ref.item;
       return raw && typeof raw === "object" && !Array.isArray(raw) ? [raw as Record<string, unknown>] : [];
     });
-    const extras = wakes.filter((item) => item.source !== "message").map(extraOf);
-    const wakeItems = [...items, ...extras];
+    const extras = wakes.filter((item) => item.source !== "message" && item.source !== "todo_brief").map(extraOf);
+    const wakeItems = [...items, ...briefs, ...extras];
     return {
       pending: [],
+      briefs,
       offset,
       language,
       hasItems: wakeItems.length > 0,
@@ -354,6 +438,8 @@ export function createLoop(opts: {
           owner_id: agent.owner_id,
           wake_id: primary?.wake_id,
           language,
+          self_conversation_id: selfConvId,
+          manager_dm_id: managerDmId,
           members: ctx.members,
           conversations: ctx.conversations,
           ...clock,
@@ -371,7 +457,9 @@ export function createLoop(opts: {
       const messages = (await readJsonl(file)) as ChatMessage[];
       const allWakes = [...wakes];
       const deliveredPending: Record<string, unknown>[] = [];
+      const deliveredBriefs: Record<string, unknown>[] = [];
       const seenPendingKeys = new Set<string>();
+      const seenBriefKeys = new Set<string>();
       const recordPending = (items: Record<string, unknown>[]) => {
         for (const item of items) {
           const key = seqKeyOf(item);
@@ -380,12 +468,21 @@ export function createLoop(opts: {
           deliveredPending.push(item);
         }
       };
+      const recordBriefs = (items: Record<string, unknown>[]) => {
+        for (const item of items) {
+          const key = briefKeyOf(item);
+          if (key && seenBriefKeys.has(key)) continue;
+          if (key) seenBriefKeys.add(key);
+          deliveredBriefs.push(item);
+        }
+      };
 
       let offset = 0;
       let language: TeamLanguage = "en";
       if (!lastUserHasWake(messages, primary.wake_id)) {
         const built = await buildUser(agent, allWakes);
         recordPending(built.pending);
+        recordBriefs(built.briefs);
         offset = built.offset;
         language = built.language;
         await appendJsonl(file, built.user);
@@ -393,17 +490,25 @@ export function createLoop(opts: {
       } else if (agent.type === "manager") {
         const pendingRaw = await opts.link.callHub({ cmd: "manager.pending", team_id: agent.team_id });
         const currentPending = asList(pendingRaw.items);
+        const currentBriefs = asList(pendingRaw.todo_briefs);
         const alreadyInUser = seenSeqs(lastUserMessage(messages));
+        const alreadyBriefs = seenBriefs(lastUserMessage(messages));
         for (const key of alreadyInUser) seenPendingKeys.add(key);
+        for (const key of alreadyBriefs) seenBriefKeys.add(key);
         recordPending(currentPending.filter((item) => {
           const key = seqKeyOf(item);
           return Boolean(key && alreadyInUser.has(key));
         }));
+        recordBriefs(currentBriefs.filter((item) => {
+          const key = briefKeyOf(item);
+          return Boolean(key && alreadyBriefs.has(key));
+        }));
         const tail = messages[messages.length - 1];
         const turnDone = tail?.role === "assistant" && unansweredToolCalls(messages).length === 0 && toolCallsOf(tail).length === 0;
-        if (turnDone && hasUnseen(currentPending, alreadyInUser)) {
+        if (turnDone && (hasUnseen(currentPending, alreadyInUser) || hasUnseenBriefs(currentBriefs, alreadyBriefs))) {
           const built = await buildUser(agent, allWakes);
           recordPending(built.pending);
+          recordBriefs(built.briefs);
           offset = built.offset;
           language = built.language;
           await appendJsonl(file, built.user);
@@ -414,9 +519,32 @@ export function createLoop(opts: {
           language = meta.language;
         }
       } else {
-        const meta = await teamMetaOf(agent.team_id);
-        offset = meta.offset;
-        language = meta.language;
+        const avatarPending = await opts.link.callHub({
+          cmd: "avatar.pending",
+          team_id: agent.team_id,
+          owner_id: agent.owner_id,
+        }).catch(() => ({ todo_briefs: [] }));
+        const currentBriefs = asList(avatarPending.todo_briefs);
+        const alreadyBriefs = seenBriefs(lastUserMessage(messages));
+        for (const key of alreadyBriefs) seenBriefKeys.add(key);
+        recordBriefs(currentBriefs.filter((item) => {
+          const key = briefKeyOf(item);
+          return Boolean(key && alreadyBriefs.has(key));
+        }));
+        const tail = messages[messages.length - 1];
+        const turnDone = tail?.role === "assistant" && unansweredToolCalls(messages).length === 0 && toolCallsOf(tail).length === 0;
+        if (turnDone && hasUnseenBriefs(currentBriefs, alreadyBriefs)) {
+          const built = await buildUser(agent, allWakes);
+          recordBriefs(built.briefs);
+          offset = built.offset;
+          language = built.language;
+          await appendJsonl(file, built.user);
+          messages.push(built.user);
+        } else {
+          const meta = await teamMetaOf(agent.team_id);
+          offset = meta.offset;
+          language = meta.language;
+        }
       }
 
       let activeConversationId = conversationOf(allWakes, deliveredPending);
@@ -470,10 +598,16 @@ export function createLoop(opts: {
         for (const item of nextWakes) {
           if (!allWakes.some((w) => w.wake_id === item.wake_id)) allWakes.push(item);
         }
-        const built = await buildUser(agent, nextWakes, agent.type === "manager" ? seenPendingKeys : undefined);
+        const built = await buildUser(
+          agent,
+          nextWakes,
+          agent.type === "manager" ? seenPendingKeys : undefined,
+          seenBriefKeys,
+        );
         offset = built.offset;
         if (!built.hasItems) return false;
         recordPending(built.pending);
+        recordBriefs(built.briefs);
         const nextConv = conversationOf(nextWakes, built.pending);
         if (nextConv) activeConversationId = nextConv;
         await appendJsonl(file, built.user);
@@ -584,6 +718,7 @@ export function createLoop(opts: {
         messages.push(note);
       }
 
+      const ackedBriefs = briefsMapOf(deliveredBriefs);
       if (agent.type === "manager") {
         const delivered = deliveredOf(deliveredPending);
         const stamps = allWakes.flatMap((item) => {
@@ -597,6 +732,14 @@ export function createLoop(opts: {
           team_id: agent.team_id,
           delivered,
           ...(lastTime ? { last_time_wake_at: lastTime } : {}),
+          ...(Object.keys(ackedBriefs).length ? { briefs: ackedBriefs } : {}),
+        });
+      } else if (Object.keys(ackedBriefs).length) {
+        await opts.link.callHub({
+          cmd: "avatar.ack",
+          team_id: agent.team_id,
+          owner_id: agent.owner_id,
+          briefs: ackedBriefs,
         });
       }
     },

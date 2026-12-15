@@ -137,4 +137,35 @@ describe("wakes", () => {
     expect(listed).toEqual([saved]);
     expect(listed[0]?.source).toBe("schedule");
   });
+
+  it("todo_brief 唤醒按 sig 去重，不同版本正常入队", async () => {
+    const dir = await tempDir();
+    const wakes = createWakes(dir);
+    const first = await wakes.add({
+      agent_id: "ag_1",
+      owner_id: "usr_b",
+      agent_type: "avatar",
+      due_at: at("2026-01-01T00:00:00.000Z"),
+      source: "todo_brief",
+      ref: { sig: "T1:1" },
+    });
+    const dup = await wakes.add({
+      agent_id: "ag_1",
+      owner_id: "usr_b",
+      agent_type: "avatar",
+      due_at: at("2026-01-01T00:00:05.000Z"),
+      source: "todo_brief",
+      ref: { sig: "T1:1" },
+    });
+    expect(dup.wake_id).toBe(first.wake_id);
+    await wakes.add({
+      agent_id: "ag_1",
+      owner_id: "usr_b",
+      agent_type: "avatar",
+      due_at: at("2026-01-01T00:00:10.000Z"),
+      source: "todo_brief",
+      ref: { sig: "T1:2" },
+    });
+    expect(await wakes.list()).toHaveLength(2);
+  });
 });

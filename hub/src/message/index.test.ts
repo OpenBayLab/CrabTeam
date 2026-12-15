@@ -125,7 +125,7 @@ describe("message", () => {
       name: "产品发布",
       description: "发布",
       final_deadline: Date.parse("2026-11-25T18:00:00.000Z"),
-      required_deliverables: [{ id: "D1", name: "报告", description: "", acceptance: "" }],
+      required_deliverables: [{ id: "D1", name: "报告", description: "" }],
       optional_deliverables: [],
       milestones: [
         { id: "M1", title: "调研", description: "", deadline: Date.parse("2026-11-05T18:00:00.000Z"), deliverable_ids: ["D1"], depends_on: [] },
@@ -260,5 +260,33 @@ describe("message", () => {
     expect(pending).not.toContain("做到哪了");
     const seenByOwner = (await message.list(owner, managerAvatar.conversation_id, 0, 20)).map((item) => item.text);
     expect(seenByOwner).toContain("写到一半");
+
+    const okZh = await message.append(admin, created.team_id + "." + (await team.listConversations(created.team_id)).find((c) => c.type === "group")!.conversation_id.split(".")[1], {
+      text: "测".repeat(400),
+      as: "manager",
+    });
+    expect(okZh.text.length).toBe(400);
+    const groupConv = (await team.listConversations(created.team_id)).find((c) => c.type === "group")!;
+    await expect(message.append(admin, groupConv.conversation_id, {
+      text: "测".repeat(401),
+      as: "manager",
+    })).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(message.append(admin, groupConv.conversation_id, {
+      text: "a".repeat(801),
+      as: "manager",
+    })).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(message.append(owner, avatarDm.conversation_id, {
+      text: "测".repeat(401),
+      as: "avatar",
+    })).rejects.toMatchObject({ code: "invalid_request" });
+    const longAgentToAgent = await message.append(owner, managerAvatar.conversation_id, {
+      text: "测".repeat(450),
+      as: "avatar",
+    });
+    expect(longAgentToAgent.text.length).toBe(450);
+    const longHuman = await message.append(owner, groupConv.conversation_id, {
+      text: "测".repeat(500),
+    });
+    expect(longHuman.text.length).toBe(500);
   });
 });

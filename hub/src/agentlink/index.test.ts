@@ -93,6 +93,12 @@ describe("agentlink gate", () => {
     expect(gate(asset, "manager", "Write", { path: builtin })).toEqual({ ok: false, error: "路径只读" });
     expect(gate(asset, "avatar", "Write", { path: builtin })).toEqual({ ok: false, error: "路径只读" });
     expect(gate(asset, "manager", "Rm", { path: "/crabteam-agent/system/skills/builtin/crabteam-write-skill" })).toEqual({ ok: false, error: "路径只读" });
+    expect(gate(asset, "manager", "Write", { path: "/crabteam-agent/system/skills/Builtin/crabteam-write-skill/SKILL.md" })).toEqual({ ok: false, error: "路径只读" });
+    expect(gate(asset, "manager", "Rm", { path: "/crabteam-agent/system/skills" })).toEqual({ ok: false, error: "路径只读" });
+    expect(gate(asset, "manager", "Rm", { path: "/crabteam-agent/system" })).toEqual({ ok: false, error: "路径只读" });
+    expect(gate(asset, "manager", "Mv", { src: "/crabteam-agent/system/skills", dst: "/crabteam-agent/system/tmp" })).toEqual({ ok: false, error: "路径只读" });
+    expect(gate(asset, "manager", "LS", { path: "/crabteam-agent/system/skills" })).toEqual({ ok: true });
+    expect(gate(asset, "manager", "Glob", { path: "/crabteam-agent/system/skills", pattern: "**/SKILL.md" })).toEqual({ ok: true });
     expect(gate(asset, "manager", "Write", { path: user })).toEqual({ ok: true });
     expect(gate(asset, "avatar", "Write", { path: user })).toEqual({ ok: true });
   });
@@ -128,9 +134,17 @@ describe("agentlink gate", () => {
     expect(gate(asset, "avatar", "propose_plan").ok).toBe(false);
   });
 
-  it("Grep 搜索根校验", () => {
+  it("Grep 搜索根校验与数组文件参数越界及群空间代交拦截", () => {
+    const asset = parsePermissions(assetYaml);
     expect(gate(perms, "manager", "Grep", { path: "/crabteam-agent/data/", pattern: "hi" })).toEqual({ ok: true });
     expect(gate(perms, "manager", "Grep", { path: "/etc", pattern: "hi" }).ok).toBe(false);
     expect(gate(perms, "manager", "Grep", { pattern: "hi" })).toEqual({ ok: false, error: "缺少路径" });
+    expect(gate(asset, "avatar", "submit_deliverable", { files: ["/crabteam-agent/data/T1/out.md"] })).toEqual({ ok: true });
+    expect(gate(asset, "avatar", "submit_deliverable", { files: ["/crabteam-public/out.md"] })).toEqual({
+      ok: false,
+      error: "不能将群空间文件作为个人交付物提交",
+    });
+    expect(gate(asset, "avatar", "submit_deliverable", { files: ["/etc/passwd"] }).ok).toBe(false);
+    expect(gate(asset, "manager", "send_message", { files: ["/crabteam-agent/tasks/a\0b.md"] }).ok).toBe(false);
   });
 });

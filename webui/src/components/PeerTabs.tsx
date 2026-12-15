@@ -25,33 +25,39 @@ export function PeerTabs({
   const agent = (team.conversations || []).find((item) => item.type !== "member_dm" && rowKey(team, item, hubs) === key);
   const personOn = conv.type === "member_dm";
   const hint = kind === "manager" ? t("peer.managerOff") : t("peer.avatarOff");
-  const agentLabel = kind === "manager" ? "manager" : "avatar";
+  const name = memberName(team, peerId, t);
+  const agentLabel = kind === "manager" ? "manager" : t("conv.memberAvatar", { name });
   const personN = personOn ? 0 : (person ? unread(person) : 0);
   const agentN = personOn && agent ? unread(agent) : 0;
-  const name = memberName(team, peerId, t);
   return (
-    <Liquid label={t("peer.navLabel")} instantKey={`${team.team_id}:${peerId}:${locale}`}>
+    <Liquid id="peerTabs" label={t("peer.navLabel")} instantKey={`${team.team_id}:${peerId}:${name}:${locale}`}>
       <button
         type="button"
-        className={personOn ? "on" : ""}
+        className={`peer-person${personOn ? " on" : ""}`}
         aria-current={personOn ? "true" : undefined}
         aria-label={personN ? t("side.convUnread", { title: name, count: personN }) : undefined}
         onClick={() => onPick("person", peerId)}
       >
-        {name}
-        {personN ? <i className="badge" aria-hidden="true">{personN}</i> : null}
+        <span className="tit-box">
+          <i className="ph-fill ph-user peer-ic" aria-hidden="true" />
+          <span>{name}</span>
+          {personN ? <i className="unread-dot" aria-hidden="true" /> : null}
+        </span>
       </button>
       <button
         type="button"
-        className={personOn ? "" : "on"}
+        className={`peer-agent${personOn ? "" : " on"}`}
         disabled={!on}
-        title={on ? undefined : hint}
+        data-tip={on ? undefined : hint}
         aria-current={personOn ? undefined : "true"}
-        aria-label={!on ? hint : (agentN ? t("side.convUnread", { title: agentLabel, count: agentN }) : undefined)}
+        aria-label={agentN ? t("side.convUnread", { title: agentLabel, count: agentN }) : undefined}
         onClick={() => { if (on) onPick("agent", peerId); }}
       >
-        {agentLabel}
-        {agentN ? <i className="badge" aria-hidden="true">{agentN}</i> : null}
+        <span className="tit-box">
+          <i className="ph-fill ph-robot peer-ic ai-ic" aria-hidden="true" />
+          <span>{agentLabel}</span>
+          {agentN ? <i className="unread-dot" aria-hidden="true" /> : null}
+        </span>
       </button>
     </Liquid>
   );

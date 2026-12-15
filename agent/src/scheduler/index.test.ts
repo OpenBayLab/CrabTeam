@@ -153,11 +153,15 @@ describe("scheduler", () => {
       release = resolve;
       holds.push(resolve);
     });
+    const statuses: string[] = [];
     const scheduler = createScheduler({
       concurrency: 1,
       async run(row, items) {
         runs.push(items.map((item) => item.wake_id));
         if (row.agent_id === "mg_1" && runs.length === 1) await gate;
+      },
+      onStatus(_row, status) {
+        statuses.push(status);
       },
     });
     scheduler.seedOnline(["usr_a"]);
@@ -168,7 +172,9 @@ describe("scheduler", () => {
     expect(runs).toEqual([["w1"]]);
     release();
     await waitUntil(() => runs.length === 2);
+    await waitUntil(() => statuses[statuses.length - 1] === "idle");
     expect(runs).toEqual([["w1"], ["w2"]]);
+    expect(statuses.indexOf("idle")).toBe(statuses.length - 1);
   });
 
   it("失败不删记录", async () => {

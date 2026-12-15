@@ -33,12 +33,16 @@ function placeThumb(el: HTMLElement, instant: boolean) {
 }
 
 export function Liquid({
+  id,
   seg,
+  className,
   label,
   instantKey,
   children,
 }: {
+  id?: string;
   seg?: boolean;
+  className?: string;
   label: string;
   instantKey: string;
   children: ReactNode;
@@ -69,14 +73,14 @@ export function Liquid({
   const thumb = <i className="liq-thumb" aria-hidden="true" />;
   if (seg) {
     return (
-      <span ref={setRef} className="liq seg" role="group" aria-label={label}>
+      <span ref={setRef} id={id} className={`liq ${className || "seg"}`} role="group" aria-label={label}>
         {thumb}
         {children}
       </span>
     );
   }
   return (
-    <nav ref={setRef} className="liq peer-tabs" aria-label={label}>
+    <nav ref={setRef} id={id} className={`liq ${className || "peer-tabs"}`} aria-label={label}>
       {thumb}
       {children}
     </nav>

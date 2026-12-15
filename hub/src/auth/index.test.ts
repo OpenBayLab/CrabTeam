@@ -85,7 +85,7 @@ describe("auth", () => {
     const oldCode = (await auth.createAdmin("林舟")).code;
     const admin = await auth.redeemBindCode(oldCode);
     const other = await auth.redeemBindCode((await auth.createAdmin("钱越")).code);
-    const member = await auth.redeemInviteCode(await auth.issueInviteCode("tm_member", "成员"));
+    const member = await auth.redeemInviteCode((await auth.issueInviteCode("tm_member", "成员")).code);
     const fresh = await auth.regenAdminCode("林舟");
     await expect(auth.redeemBindCode(oldCode)).rejects.toMatchObject({ code: "code_used" });
     await expect(auth.resolveIdentity(admin.access_token)).rejects.toMatchObject({
@@ -121,5 +121,28 @@ describe("auth", () => {
     });
     await expect(auth.resolveIdentity(other.access_token)).resolves.toMatchObject({ user_id: other.user.user_id });
     await expect(auth.listAdmins()).resolves.toEqual([{ user_id: other.user.user_id, display_name: "钱越" }]);
+  });
+
+  it("未加入邀请支持查询、同名排他与移除作废后重新生成", async () => {
+    const { auth } = await setup();
+    const first = await auth.issueInviteCode("tm_inv", "赵敏");
+    expect(first.invite_id).toMatch(/^inv_/);
+    await expect(auth.listInvites("tm_inv")).resolves.toEqual([
+      { invite_id: first.invite_id, display_name: "赵敏", created_at: 1_700_000_000_000 },
+    ]);
+    await expect(auth.hasPendingInvite("tm_inv", "赵敏")).resolves.toBe(true);
+    await expect(auth.issueInviteCode("tm_inv", "赵敏")).rejects.toMatchObject({ code: "invalid_request" });
+    await auth.revokeInvite("tm_inv", first.invite_id);
+    await expect(auth.listInvites("tm_inv")).resolves.toEqual([]);
+    await expect(auth.hasPendingInvite("tm_inv", "赵敏")).resolves.toBe(false);
+    await expect(auth.peekInvite(first.code)).rejects.toMatchObject({ code: "code_used" });
+    await expect(auth.redeemInviteCode(first.code)).rejects.toMatchObject({ code: "code_used" });
+    await expect(auth.revokeInvite("tm_inv", first.invite_id)).rejects.toMatchObject({ code: "not_found" });
+
+    const regen = await auth.issueInviteCode("tm_inv", "赵敏");
+    expect(regen.invite_id).not.toBe(first.invite_id);
+    const redeemed = await auth.redeemInviteCode(regen.code);
+    expect(redeemed.user.display_name).toBe("赵敏");
+    await expect(auth.listInvites("tm_inv")).resolves.toEqual([]);
   });
 });

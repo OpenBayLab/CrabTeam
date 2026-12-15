@@ -33,10 +33,17 @@ export interface TeamEvent {
   next_wake_at?: string | null;
 }
 
+function validSeg(value: string): boolean {
+  return Boolean(value) && value !== "." && value !== ".." && !value.includes("/") && !value.includes("\\") && !value.includes("\0");
+}
+
 function teamIdOf(conversationId: string): string | null {
   const index = conversationId.lastIndexOf(".");
   if (index <= 0) return null;
-  return conversationId.slice(0, index);
+  const teamId = conversationId.slice(0, index);
+  const rest = conversationId.slice(index + 1);
+  if (!validSeg(teamId) || !validSeg(rest)) return null;
+  return teamId;
 }
 
 function newTeamId(): string {
@@ -63,6 +70,17 @@ export function selfAvatarConversation(conversations: Conversation[], userId: st
   return conversations.find((item) => item.type === "avatar_dm"
     && item.participants.some((part) => part.kind === "member" && part.member_id === userId)
     && item.participants.some((part) => part.kind === "avatar" && part.member_id === userId));
+}
+
+export function memberManagerDm(conversations: Conversation[], userId: string): Conversation | undefined {
+  return conversations.find((item) => item.type === "manager_dm"
+    && item.participants.some((part) => part.kind === "member" && part.member_id === userId));
+}
+
+export function avatarCanRead(conv: Conversation, userId: string): boolean {
+  if (conv.participants.some((part) => part.kind === "avatar" && part.member_id === userId)) return true;
+  return conv.type === "manager_dm"
+    && conv.participants.some((part) => part.kind === "member" && part.member_id === userId);
 }
 
 function sameMembers(ids: string[], want: string[]): boolean {
@@ -92,6 +110,14 @@ export function createTeam(store: Store, deps: {
   appendSystem: (conversationId: string, text: string) => Promise<unknown>;
   revokeMember?: (userId: string, teamId: string) => Promise<void>;
   eraseTeam?: (teamId: string) => Promise<void>;
+  issueInvite?: (teamId: string, displayName: string) => Promise<{
+    invite_id: string;
+    display_name: string;
+    created_at: number;
+    code: string;
+  }>;
+  revokeInvite?: (teamId: string, inviteId: string) => Promise<void>;
+  hasPendingInvite?: (teamId: string, displayName: string) => Promise<boolean>;
   onTeamCreated?: (team: TeamFile) => Promise<void>;
   provision?: (teamId: string) => Promise<void>;
   deprovision?: (teamId: string) => Promise<void>;
@@ -116,6 +142,7 @@ export function createTeam(store: Store, deps: {
   }
 
   async function readTeam(teamId: string): Promise<TeamFile | null> {
+    if (!validSeg(teamId)) return null;
     try {
       return await store.readJson(`teams/${teamId}/team.json`, TeamFileSchema);
     } catch (err) {
@@ -125,6 +152,7 @@ export function createTeam(store: Store, deps: {
   }
 
   async function readConversations(teamId: string): Promise<Conversation[]> {
+    if (!validSeg(teamId)) return [];
     try {
       return (await store.readJson(`teams/${teamId}/conversations.json`, ConversationsFileSchema)).conversations;
     } catch (err) {
@@ -198,7 +226,6 @@ export function createTeam(store: Store, deps: {
   }): Promise<void> {
     if (input.agent_type === "manager") managerStates.set(input.team_id, input.status);
     else avatarStates.set(`${input.team_id}:${input.owner_id}`, input.status);
-    const team = await readTeam(input.team_id);
     deps.publish([input.owner_id], {
       type: "agent.changed",
       team_id: input.team_id,
@@ -208,17 +235,6 @@ export function createTeam(store: Store, deps: {
       error: input.error,
       next_wake_at: input.next_wake_at,
     });
-    if (!team) return;
-    const others = team.members.map((item) => item.user_id).filter((id) => id !== input.owner_id);
-    if (others.length) {
-      deps.publish(others, {
-        type: "agent.changed",
-        team_id: input.team_id,
-        agent_type: input.agent_type,
-        user_id: input.owner_id,
-        status: input.status,
-      });
-    }
   }
 
   function sandboxError(err: unknown): never {
@@ -446,6 +462,53 @@ export function createTeam(store: Store, deps: {
       }
     },
 
+    async createInvite(actor: Actor, teamId: string, displayName: string): Promise<{
+      invite_id: string;
+      display_name: string;
+      created_at: number;
+      utc_offset: number;
+      code: string;
+    }> {
+      if (!actor.is_admin) throw Errors.forbidden();
+      const name = parseName(displayName);
+      const saved = await store.withLock(`team:${teamId}`, async () => {
+        const team = await readTeam(teamId);
+        if (!team) throw Errors.notFound();
+        if (team.owner_id !== actor.user_id) throw Errors.forbidden();
+        if (team.members.some((item) => item.display_name === name)) {
+          throw Errors.invalidRequest("成员名称已存在");
+        }
+        if (!deps.issueInvite) throw new Error("issueInvite 未装配");
+        const issued = await deps.issueInvite(teamId, name);
+        return {
+          ...issued,
+          utc_offset: team.utc_offset,
+          memberIds: team.members.map((item) => item.user_id),
+        };
+      });
+      deps.publish(saved.memberIds, { type: "member.changed", team_id: teamId });
+      return {
+        invite_id: saved.invite_id,
+        display_name: saved.display_name,
+        created_at: saved.created_at,
+        utc_offset: saved.utc_offset,
+        code: saved.code,
+      };
+    },
+
+    async removeInvite(actor: Actor, teamId: string, inviteId: string): Promise<void> {
+      if (!actor.is_admin) throw Errors.forbidden();
+      const memberIds = await store.withLock(`team:${teamId}`, async () => {
+        const team = await readTeam(teamId);
+        if (!team) throw Errors.notFound();
+        if (team.owner_id !== actor.user_id) throw Errors.forbidden();
+        if (!deps.revokeInvite) throw new Error("revokeInvite 未装配");
+        await deps.revokeInvite(teamId, inviteId);
+        return team.members.map((item) => item.user_id);
+      });
+      deps.publish(memberIds, { type: "member.changed", team_id: teamId });
+    },
+
     async assertAdmin(actor: Actor, teamId: string): Promise<TeamFile> {
       if (!actor.is_admin) throw Errors.forbidden();
       const team = await readTeam(teamId);
@@ -590,10 +653,12 @@ export function createTeam(store: Store, deps: {
           await store.writeJson(`teams/${teamId}/conversations.json`, { conversations: [...conversations, conv] });
           return { conv, notify: [actor.user_id, input.peer] };
         }
-        if (!self.is_admin) throw Errors.forbidden();
+        const ownerOpen = !self.is_admin && input.peer === actor.user_id;
+        if (!self.is_admin && !ownerOpen) throw Errors.forbidden();
         const found = foundOf("manager_avatar", [input.peer]);
         if (found) return { conv: found, notify: [] as string[] };
-        const viewers = [...new Set([self.user_id, input.peer])];
+        const adminId = team.members.find((item) => item.is_admin)?.user_id;
+        const viewers = [...new Set([adminId, input.peer].filter((id): id is string => Boolean(id)))];
         const conv: Conversation = {
           conversation_id: newConversationId(teamId),
           team_id: teamId,
@@ -660,6 +725,9 @@ export function createTeam(store: Store, deps: {
         if (!target) throw Errors.invalidRequest("不是该 team 成员");
         if (target.display_name === name) return null;
         if (team.members.some((item) => item.user_id !== userId && item.display_name === name)) {
+          throw Errors.invalidRequest("成员名称已存在");
+        }
+        if (deps.hasPendingInvite && await deps.hasPendingInvite(teamId, name)) {
           throw Errors.invalidRequest("成员名称已存在");
         }
         const next = TeamFileSchema.parse({

@@ -9,8 +9,8 @@ Agent 的全部文件工具（`Read`、`Write`、`Edit`、`Glob`、`Grep`、`LS`
 
 | 根路径 | 物理含义 | Manager 权限 | Avatar 权限 | 核心用途 |
 | --- | --- | --- | --- | --- |
-| `/crabteam-agent/` | 当前 Agent 的专属工作目录 | `system/` 读写（`skills/builtin/` 只读），`data/` 只读 | `system/` 读写（`skills/builtin/` 只读），`data/` 只读 | 维护 `system/memory.md`、`personality.md`、`skills/user/`；读取主人放入 `data/` 的参考资料 |
-| `/crabteam-private/` | `/crabteam-private/<conversation_id>/<文件名>` | 只读（仅限参与的会话） | 只读（仅限参与的会话） | 读取会话中已发出的附件，不可写入，不可作为 `Cp` 或 `Mv` 的目标 |
+| `/crabteam-agent/` | 当前 Agent 的专属工作目录 | `tasks/` 与 `system/` 读写（`skills/builtin/` 只读），`data/` 只读 | `tasks/` 与 `system/` 读写（`skills/builtin/` 只读），`data/` 只读 | 在 `tasks/<todo_id>/TASK-v<N>.md` 落盘任务书与 `refs/` 参考资料；维护 `system/memory.md`、`personality.md`、`skills/user/`；只读核查 `data/`（含 `data/<todo_id>/PROGRESS.md` 与交付产物） |
+| `/crabteam-private/` | `/crabteam-private/<conversation_id>/<文件名>` | 只读（仅限参与的会话） | 只读（参与的会话及主人专属 `manager_dm`） | 读取会话中已发出的附件，不可写入，不可作为 `Cp` 或 `Mv` 的目标 |
 | `/crabteam-public/` | 团队共享群空间（网盘正式区） | **可读写** | 只读 | 沉淀团队结构化目录、项目索引、台账册与经审核通过的正式交付物 |
 
 ## 关键操作与防坑提示

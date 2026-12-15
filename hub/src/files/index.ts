@@ -9,17 +9,12 @@ import {
   type FormalSource,
 } from "../shared/schemas/index.js";
 import type { Store } from "../store/index.js";
-import { canRead, canSpeak, type Actor } from "../team/index.js";
+import { avatarCanRead, canRead, canSpeak, type Actor } from "../team/index.js";
 
 const EMPTY_FORMAL = { files: {} as Record<string, FormalSource> };
 
 function safeName(name: string): string {
-  let value = name.trim();
-  try {
-    value = decodeURIComponent(value);
-  } catch {
-    throw Errors.invalidRequest("文件名无效");
-  }
+  const value = name.trim();
   if (!value || value.includes("/") || value.includes("\\") || value.includes("\0") || value === "." || value === "..") {
     throw Errors.invalidRequest("文件名无效");
   }
@@ -41,6 +36,7 @@ function uniqueName(name: string, taken: Set<string>): string {
 }
 
 function drivePath(input: string): string {
+  if (input.includes("\0")) throw Errors.invalidRequest("路径无效");
   const value = input.trim().replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
   if (!value) return "";
   if (value.split("/").some((part) => !part || part === "." || part === "..")) throw Errors.invalidRequest("路径无效");
@@ -52,6 +48,7 @@ export function createFiles(store: Store, deps: {
   getConversation: (conversationId: string) => Promise<Conversation | null>;
   ensureAdmin: (actor: Actor, teamId: string) => Promise<unknown>;
   memberIds: (teamId: string) => Promise<string[]>;
+  avatarOf: (teamId: string, userId: string) => Promise<{ enabled: boolean; display_name: string } | null>;
   publish: (userIds: string[], event: { type: "team.changed"; team_id: string }) => void;
 }) {
   async function conversation(conversationId: string): Promise<Conversation> {
@@ -67,7 +64,8 @@ export function createFiles(store: Store, deps: {
       return;
     }
     if (as === "avatar") {
-      if (!conv.participants.some((item) => item.kind === "avatar" && item.member_id === actor.user_id)) throw Errors.forbidden();
+      if (!(await deps.avatarOf(conv.team_id, actor.user_id))?.enabled) throw Errors.forbidden();
+      if (!avatarCanRead(conv, actor.user_id)) throw Errors.forbidden();
       return;
     }
     if (!canRead(actor, conv)) throw Errors.forbidden();
@@ -78,6 +76,13 @@ export function createFiles(store: Store, deps: {
     if (as === "manager") {
       await deps.ensureAdmin(actor, conv.team_id);
       if (!conv.participants.some((item) => item.kind === "manager")) throw Errors.forbidden();
+      return;
+    }
+    if (as === "avatar") {
+      if (!(await deps.avatarOf(conv.team_id, actor.user_id))?.enabled) throw Errors.forbidden();
+      if (!conv.participants.some((item) => item.kind === "avatar" && item.member_id === actor.user_id)) {
+        throw Errors.forbidden();
+      }
       return;
     }
     if (!canSpeak(actor, conv, "member")) throw Errors.forbidden();
@@ -130,12 +135,29 @@ export function createFiles(store: Store, deps: {
     return { size, sha256: hash.digest("hex") };
   }
 
-  async function loadRef(actor: Actor, fileId: string, as?: string): Promise<{ teamId: string; ref: FileRef }> {
+  async function assertParentDirs(teamId: string, rel: string): Promise<void> {
+    const parts = rel.split("/");
+    let cur = "";
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      cur = cur ? `${cur}/${parts[i]}` : parts[i];
+      if ((await store.kind(`teams/${teamId}/formal/${cur}`)) === "file") {
+        throw Errors.invalidRequest("父路径不是目录");
+      }
+    }
+  }
+
+  async function loadRef(actor: Actor, fileId: string, as?: string, expectedTeamId?: string): Promise<{ teamId: string; ref: FileRef }> {
     const found = await locate(fileId);
     if (!found) throw Errors.notFound();
+    if ((actor.team_id && found.teamId !== actor.team_id) || (expectedTeamId && found.teamId !== expectedTeamId)) {
+      throw Errors.notFound();
+    }
     const conv = await conversation(found.ref.conversation_id);
     await assertRead(actor, conv, as);
-    if (!found.ref.message_id && found.ref.uploader !== actor.user_id && as !== "manager") throw Errors.forbidden();
+    if (!found.ref.message_id) {
+      const own = as === "manager" ? found.ref.uploader === "manager" : found.ref.uploader === actor.user_id;
+      if (!own) throw Errors.forbidden();
+    }
     return found;
   }
 
@@ -203,13 +225,13 @@ export function createFiles(store: Store, deps: {
       return (await readIndex(conv.team_id, conversationId)).filter((item) => item.message_id);
     },
 
-    async read(actor: Actor, fileId: string, as?: string): Promise<{ ref: FileRef; body: Buffer }> {
-      const found = await loadRef(actor, fileId, as);
+    async read(actor: Actor, fileId: string, as?: string, expectedTeamId?: string): Promise<{ ref: FileRef; body: Buffer }> {
+      const found = await loadRef(actor, fileId, as, expectedTeamId);
       return { ref: found.ref, body: await store.readBinary(`teams/${found.teamId}/${found.ref.staging_path}`) };
     },
 
-    async info(actor: Actor, fileId: string, as?: string): Promise<{ name: string }> {
-      const found = await loadRef(actor, fileId, as);
+    async info(actor: Actor, fileId: string, as?: string, expectedTeamId?: string): Promise<{ name: string }> {
+      const found = await loadRef(actor, fileId, as, expectedTeamId);
       return { name: found.ref.name };
     },
 
@@ -277,15 +299,21 @@ export function createFiles(store: Store, deps: {
       const rel = drivePath(rawPath);
       if (!rel) throw Errors.invalidRequest("路径无效");
       const saved = await store.withLock(`team:${teamId}`, async () => {
+        await assertParentDirs(teamId, rel);
         const dest = `teams/${teamId}/formal/${rel}`;
         const current = await store.kind(dest);
         if (current === "dir" || (current && !overwrite)) throw Errors.invalidRequest("路径已存在");
         const tmp = `teams/${teamId}/formal/.tmp/${randomBytes(6).toString("hex")}`;
         const staged = await spool(tmp, source);
-        if (current === "file") await store.remove(dest);
-        await store.renameRel(tmp, dest);
+        try {
+          if (current === "file") await store.remove(dest);
+          await store.renameRel(tmp, dest);
+        } catch (err) {
+          await store.remove(tmp).catch(() => undefined);
+          throw err;
+        }
         const files = await readFormal(teamId);
-        files[rel] = { file_id: null, message_id: null, by: actor.user_id, uploader: null };
+        files[rel] = { file_id: null, message_id: null, by: as === "manager" ? "manager" : actor.user_id, uploader: null };
         await writeFormal(teamId, files);
         return { path: rel, size: staged.size, sha256: staged.sha256 };
       });
@@ -305,6 +333,7 @@ export function createFiles(store: Store, deps: {
         const current = await store.kind(target);
         if (input.op === "mkdir") {
           if (current) throw Errors.invalidRequest("路径已存在");
+          await assertParentDirs(teamId, from);
           await store.ensureDir(`teams/${teamId}/formal/${from}`);
           return;
         }
@@ -320,6 +349,7 @@ export function createFiles(store: Store, deps: {
         if (!dest) throw Errors.invalidRequest("路径无效");
         if (dest === from || dest.startsWith(`${from}/`)) throw Errors.invalidRequest("路径无效");
         if (await store.kind(`teams/${teamId}/formal/${dest}`)) throw Errors.invalidRequest("路径已存在");
+        await assertParentDirs(teamId, dest);
         await store.renameRel(target, `teams/${teamId}/formal/${dest}`);
         const next: Record<string, FormalSource> = {};
         for (const [key, value] of Object.entries(files)) {
@@ -340,13 +370,20 @@ export function createFiles(store: Store, deps: {
       if (!found || found.teamId !== teamId) throw Errors.notFound();
       const conv = await conversation(found.ref.conversation_id);
       if (!conv.participants.some((item) => item.kind === "manager")) throw Errors.forbidden();
+      if (!found.ref.message_id && found.ref.uploader !== "manager") throw Errors.forbidden();
       await store.withLock(`team:${teamId}`, async () => {
+        await assertParentDirs(teamId, rel);
         const dest = `teams/${teamId}/formal/${rel}`;
         if (await store.kind(dest)) throw Errors.invalidRequest("路径已存在");
         const body = await store.readBinary(`teams/${teamId}/${found.ref.staging_path}`);
         const tmp = `teams/${teamId}/formal/.tmp/${randomBytes(6).toString("hex")}`;
         await store.appendBinary(tmp, body);
-        await store.renameRel(tmp, dest);
+        try {
+          await store.renameRel(tmp, dest);
+        } catch (err) {
+          await store.remove(tmp).catch(() => undefined);
+          throw err;
+        }
         const files = await readFormal(teamId);
         files[rel] = { file_id: found.ref.file_id, message_id: found.ref.message_id, by: "manager", uploader: found.ref.uploader };
         await writeFormal(teamId, files);

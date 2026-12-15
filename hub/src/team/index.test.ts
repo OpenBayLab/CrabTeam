@@ -82,7 +82,7 @@ describe("team", () => {
     const store = createStore(dir);
     await writeLayout(store, edgeLayout);
     const auth = createAuth(store, { now: () => 1_700_000_000_000 });
-    const code = await auth.issueInviteCode("tm_once", "B");
+    const { code } = await auth.issueInviteCode("tm_once", "B");
     const joined = await auth.redeemInviteCode(code);
     expect(joined.user.display_name).toBe("B");
     expect(joined.user.is_admin).toBe(false);
@@ -99,9 +99,9 @@ describe("team", () => {
     const adminIssued = await auth.redeemBindCode((await auth.createAdmin("管理员")).code);
     const admin = { ...adminIssued.user, team_id: null as string | null };
     const created = await team.createTeam(admin, "发布", 8);
-    const joinedB = await auth.redeemInviteCode(await auth.issueInviteCode(created.team_id, "B"));
+    const joinedB = await auth.redeemInviteCode((await auth.issueInviteCode(created.team_id, "B")).code);
     await team.addMember(created.team_id, joinedB.user);
-    const joinedC = await auth.redeemInviteCode(await auth.issueInviteCode(created.team_id, "C"));
+    const joinedC = await auth.redeemInviteCode((await auth.issueInviteCode(created.team_id, "C")).code);
     await team.addMember(created.team_id, joinedC.user);
     const memberB = { ...joinedB.user, team_id: created.team_id };
     const memberC = { ...joinedC.user, team_id: created.team_id };
@@ -316,7 +316,7 @@ describe("team", () => {
     const other = await auth.redeemBindCode((await auth.createAdmin("钱越")).code);
     const otherAdmin = { ...other.user, team_id: null as string | null };
     await team.createTeam(otherAdmin, "发布", 8);
-    const joined = await auth.redeemInviteCode(await auth.issueInviteCode(created.team_id, "乙"));
+    const joined = await auth.redeemInviteCode((await auth.issueInviteCode(created.team_id, "乙")).code);
     await team.addMember(created.team_id, joined.user);
     await team.deleteTeam(admin, created.team_id);
     await expect(auth.resolveIdentity(joined.access_token)).rejects.toMatchObject({ extra: { reason: "team_deleted" } });
@@ -356,8 +356,7 @@ describe("team", () => {
       next_wake_at: "2026-05-01 10:00:00",
     });
     expect(team.getManagerStatus(enTeam.team_id)).toBe("running");
-    expect(events).toHaveLength(2);
-    expect(events[0]).toEqual({
+    expect(events).toEqual([{
       to: ["usr_admin"],
       ev: {
         type: "agent.changed",
@@ -368,16 +367,6 @@ describe("team", () => {
         error: "secret-detail",
         next_wake_at: "2026-05-01 10:00:00",
       },
-    });
-    expect(events[1]).toEqual({
-      to: ["usr_b"],
-      ev: {
-        type: "agent.changed",
-        team_id: enTeam.team_id,
-        agent_type: "manager",
-        user_id: "usr_admin",
-        status: "running",
-      },
-    });
+    }]);
   });
 });

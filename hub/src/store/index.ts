@@ -74,7 +74,7 @@ function assetRoot(): string {
   return path.resolve(fileURLToPath(new URL(rel, import.meta.url)));
 }
 
-const CLIENT_FILE = /^crabteam-client-(\d+\.\d+\.\d+)\.js$/;
+const CLIENT_FILE = /^crabteam-client-(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)\.js$/;
 
 export function createStore(dataRoot: string, io: StoreIo = defaultIo) {
   const root = path.resolve(dataRoot);

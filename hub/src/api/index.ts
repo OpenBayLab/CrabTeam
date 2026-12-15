@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { fromLocalDeep, toLocalDeep } from "../../../shared/time.js";
+import { formatLocal, fromLocalDeep, toLocalDeep } from "../../../shared/time.js";
 import type { AgentLink } from "../agentlink/index.js";
 import type { Auth, Identity } from "../auth/index.js";
 import type { EventModule } from "../event/index.js";
@@ -10,6 +10,7 @@ import { inviteUrl } from "../shared/invite-url.js";
 import {
   parseName,
   AckRequestSchema,
+  AvatarAckRequestSchema,
   AgentCallResultSchema,
   AnswerCardRequestSchema,
   AgentEnabledRequestSchema,
@@ -32,7 +33,7 @@ import {
 import type { HubConfig } from "../shared/schemas/index.js";
 import type { Store } from "../store/index.js";
 import type { ProjectModule } from "../project/index.js";
-import { canRead, canSpeak, selfAvatarConversation, type Actor, type TeamModule } from "../team/index.js";
+import { canRead, canSpeak, memberManagerDm, selfAvatarConversation, type Actor, type TeamModule } from "../team/index.js";
 import type { Conversation } from "../shared/schemas/index.js";
 
 const BODY_LIMIT = 1_000_000;
@@ -48,13 +49,26 @@ export interface ApiDeps {
   agentlink: AgentLink | null;
 }
 
-function send(res: ServerResponse, status: number, body: unknown): void {
+function send(res: ServerResponse, status: number, body: unknown, close = false): void {
   const raw = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(raw),
+    ...(close ? { connection: "close" } : {}),
   });
   res.end(raw);
+}
+
+// 请求体未读完就提前返回错误时，若保持 keep-alive 会把残余字节当作下一条 HTTP 请求解析导致连接池中毒，若直接 destroy 则会触发 TCP RST 吞掉 4xx 响应
+function drainIncomplete(req: IncomingMessage): boolean {
+  if (req.complete) return false;
+  req.resume();
+  const timer = setTimeout(() => req.destroy(), 2_000);
+  timer.unref();
+  const clear = () => clearTimeout(timer);
+  req.once("end", clear);
+  req.once("close", clear);
+  return true;
 }
 
 function sendBytes(res: ServerResponse, body: Buffer, name: string): void {
@@ -118,10 +132,10 @@ function readBody(req: IncomingMessage): Promise<string> {
       resolve(value);
     };
     req.on("data", (chunk: Buffer) => {
+      if (settled) return;
       size += chunk.length;
       if (size > BODY_LIMIT) {
         fail(Errors.invalidRequest("请求体过大"));
-        req.destroy();
         return;
       }
       chunks.push(chunk);
@@ -171,6 +185,11 @@ async function presentConversation(deps: ApiDeps, actor: Actor, conv: Conversati
 async function presentTeam(deps: ApiDeps, config: HubConfig, actor: Identity, teamId: string) {
   const row = (await deps.team.listFor(actor)).find((item) => item.team.team_id === teamId);
   if (!row) throw Errors.notFound();
+  const invites = (await deps.auth.listInvites(row.team.team_id)).map((item) => ({
+    invite_id: item.invite_id,
+    display_name: item.display_name,
+    created_at: formatLocal(item.created_at, row.team.utc_offset),
+  }));
   return {
     team_id: row.team.team_id,
     hub_id: config.hub_id,
@@ -179,15 +198,16 @@ async function presentTeam(deps: ApiDeps, config: HubConfig, actor: Identity, te
     owner: await deps.auth.displayName(row.team.owner_id),
     status: row.team.status,
     manager_enabled: row.team.manager_enabled,
-    manager_status: deps.team.getManagerStatus(row.team.team_id),
+    manager_status: row.role === "admin" ? deps.team.getManagerStatus(row.team.team_id) : "idle",
     utc_offset: row.team.utc_offset,
     language: row.team.language ?? "en",
     role: row.role,
     members: row.team.members.map((member) => ({
       ...member,
       online: deps.event.isOnline(member.user_id),
-      avatar_status: deps.team.getAvatarStatus(row.team.team_id, member.user_id),
+      avatar_status: member.user_id === actor.user_id ? deps.team.getAvatarStatus(row.team.team_id, member.user_id) : "idle",
     })),
+    invites,
     former_members: row.team.former_members,
     project: { status: row.team.status, progress: await deps.project.progressCounts(row.team.team_id) },
     conversations: await Promise.all(row.conversations.map((conv) => presentConversation(deps, actor, conv))),
@@ -288,8 +308,8 @@ async function servePublic(req: IncomingMessage, res: ServerResponse, deps: ApiD
     }
     const hubMode = config.mode === "cloud" ? "cloud（云侧托管运行 Agent）" : "edge（端侧本机运行 Agent）";
     const modeStep = config.mode === "cloud"
-      ? "当前 Hub 为 cloud 模式，Manager 与 Avatar 由服务器托管运行，严禁调用 /agent/cli 或其它 /agent/* 接口。请提示用户打开 http://127.0.0.1:18002，在对应团队「设置」中选定工作目录并开启开关，保持本机 Client 进程在线即可。"
-      : "当前 Hub 为 edge 模式。若你的运行环境支持通过单条 CLI 命令将唤醒载荷投递至固定会话，请按 SKILL.md 主动调用 POST /agent/cli 为该团队完成命令登记，随后提示用户打开 http://127.0.0.1:18002 选定工作目录并开启开关。";
+      ? "当前 Hub 为 cloud 模式，Manager 与 Avatar 由服务器托管运行，严禁调用 /agent/cli 或其它 /agent/* 接口。创建或加入团队时 Client 会自动创建本地默认工作目录并开启对应 Agent，请提示用户打开 http://127.0.0.1:18002（可在「设置」中按需更换工作目录），保持本机 Client 进程在线即可。"
+      : "当前 Hub 为 edge 模式。若你的运行环境支持通过单条 CLI 命令将唤醒载荷投递至固定会话，请按 SKILL.md 主动调用 POST /agent/cli 为该团队完成命令登记，随后提示用户打开 http://127.0.0.1:18002 确认工作目录并开启开关。";
     const html = (await deps.store.readAsset("invite.html"))
       .replaceAll("{{TITLE}}", escapeHtml(title))
       .replaceAll("{{HUB_NAME}}", escapeHtml(config.name))
@@ -459,11 +479,20 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ApiDeps): 
     const parsed = InviteRequestSchema.safeParse(await readJson(req));
     if (!parsed.success) throw Errors.invalidRequest("请求体无效");
     const teamId = decodeURIComponent(invites[1]);
-    await deps.team.assertAdmin(identity, teamId);
-    const displayName = parseName(parsed.data.display_name);
-    await deps.team.ensureMemberName(teamId, displayName);
-    const code = await deps.auth.issueInviteCode(teamId, displayName);
-    send(res, 200, { url: inviteUrl(config.public_url, "invite", code) });
+    const issued = await deps.team.createInvite(identity, teamId, parseName(parsed.data.display_name));
+    send(res, 200, {
+      invite_id: issued.invite_id,
+      display_name: issued.display_name,
+      created_at: formatLocal(issued.created_at, issued.utc_offset),
+      url: inviteUrl(config.public_url, "invite", issued.code),
+    });
+    return;
+  }
+  const inviteItem = /^\/v1\/teams\/([^/]+)\/invites\/([^/]+)$/.exec(pathname);
+  if (inviteItem && req.method === "DELETE") {
+    const teamId = decodeURIComponent(inviteItem[1]);
+    await deps.team.removeInvite(identity, teamId, decodeURIComponent(inviteItem[2]));
+    send(res, 200, { team_id: teamId });
     return;
   }
   const read = /^\/v1\/conversations\/([^/]+)\/read$/.exec(pathname);
@@ -471,6 +500,9 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ApiDeps): 
     const parsed = ReadRequestSchema.safeParse(await readJson(req));
     if (!parsed.success) throw Errors.invalidRequest("请求体无效");
     const conversationId = decodeURIComponent(read[1]);
+    const conv = await deps.team.getConversation(conversationId);
+    if (!conv) throw Errors.notFound();
+    if (!canRead(identity, conv)) throw Errors.forbidden();
     const last = await deps.message.lastSeq(conversationId);
     const seq = Math.min(parsed.data.seq, last);
     const stored = seq < 1 ? 0 : await deps.team.markRead(identity, conversationId, seq);
@@ -514,11 +546,12 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ApiDeps): 
   if (managerPending && req.method === "GET") {
     const teamId = decodeURIComponent(managerPending[1]);
     await deps.team.assertAdmin(identity, teamId);
-    const [messages, delivery] = await Promise.all([
+    const [messages, delivery, todoBriefs] = await Promise.all([
       deps.message.pending(teamId),
       deps.message.delivery(teamId),
+      deps.project.pendingBriefs(teamId, identity.user_id),
     ]);
-    send(res, 200, outbound({ messages, last_time_wake_at: delivery.last_time_wake_at }, await offsetOf(deps, teamId)));
+    send(res, 200, outbound({ messages, last_time_wake_at: delivery.last_time_wake_at, todo_briefs: todoBriefs }, await offsetOf(deps, teamId)));
     return;
   }
   const managerAck = /^\/v1\/teams\/([^/]+)\/manager\/ack$/.exec(pathname);
@@ -528,7 +561,37 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ApiDeps): 
     const off = await offsetOf(deps, teamId);
     const parsed = AckRequestSchema.safeParse(inbound(await readJson(req), off));
     if (!parsed.success) throw Errors.invalidRequest("请求体无效");
-    send(res, 200, outbound(await deps.message.ack(teamId, parsed.data), off));
+    const saved = await deps.message.ack(teamId, parsed.data);
+    if (parsed.data.briefs) await deps.project.ackBriefs(teamId, identity.user_id, parsed.data.briefs);
+    send(res, 200, outbound(saved, off));
+    return;
+  }
+  const avatarPending = /^\/v1\/teams\/([^/]+)\/avatar\/pending$/.exec(pathname);
+  if (avatarPending && req.method === "GET") {
+    const teamId = decodeURIComponent(avatarPending[1]);
+    if (identity.team_id && identity.team_id !== teamId) throw Errors.forbidden();
+    await deps.team.assertMember(teamId, identity.user_id);
+    const [todoBriefs, conversations, off] = await Promise.all([
+      deps.project.pendingBriefs(teamId, identity.user_id),
+      deps.team.listConversations(teamId),
+      offsetOf(deps, teamId),
+    ]);
+    send(res, 200, outbound({
+      todo_briefs: todoBriefs,
+      self_conversation_id: selfAvatarConversation(conversations, identity.user_id)?.conversation_id ?? "",
+      manager_dm_id: memberManagerDm(conversations, identity.user_id)?.conversation_id ?? "",
+    }, off));
+    return;
+  }
+  const avatarAck = /^\/v1\/teams\/([^/]+)\/avatar\/ack$/.exec(pathname);
+  if (avatarAck && req.method === "POST") {
+    const teamId = decodeURIComponent(avatarAck[1]);
+    if (identity.team_id && identity.team_id !== teamId) throw Errors.forbidden();
+    await deps.team.assertMember(teamId, identity.user_id);
+    const parsed = AvatarAckRequestSchema.safeParse(await readJson(req));
+    if (!parsed.success) throw Errors.invalidRequest("请求体无效");
+    await deps.project.ackBriefs(teamId, identity.user_id, parsed.data.briefs);
+    send(res, 200, { ok: true });
     return;
   }
   const planVersion = /^\/v1\/teams\/([^/]+)\/plan\/v\/(\d+)$/.exec(pathname);
@@ -565,6 +628,13 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ApiDeps): 
       throw Errors.invalidRequest(issue ? `${where}${issue.message}` : "请求体无效");
     }
     send(res, 200, outbound(await deps.project.putProgress(identity, teamId, parsed.data), off));
+    return;
+  }
+  const todoBrief = /^\/v1\/teams\/([^/]+)\/progress\/todos\/([^/]+)\/brief$/.exec(pathname);
+  if (todoBrief && req.method === "POST") {
+    const teamId = decodeURIComponent(todoBrief[1]);
+    const saved = await deps.project.requestBrief(identity, teamId, decodeURIComponent(todoBrief[2]));
+    send(res, 200, { ok: true, ...saved });
     return;
   }
   const todoPatch = /^\/v1\/teams\/([^/]+)\/progress\/todos\/([^/]+)$/.exec(pathname);
@@ -672,11 +742,12 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ApiDeps): 
   if (staging && req.method === "GET") {
     const fileId = decodeURIComponent(staging[1]);
     const as = queryAs(url);
+    const expectedTeamId = url.searchParams.get("team_id") || undefined;
     if (url.searchParams.get("meta") === "1") {
-      send(res, 200, await deps.files.info(identity, fileId, as));
+      send(res, 200, await deps.files.info(identity, fileId, as, expectedTeamId));
       return;
     }
-    const loaded = await deps.files.read(identity, fileId, as);
+    const loaded = await deps.files.read(identity, fileId, as, expectedTeamId);
     sendBytes(res, loaded.body, loaded.ref.name);
     return;
   }
@@ -748,12 +819,13 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ApiDeps): 
 export function createApi(deps: ApiDeps) {
   return createServer((req, res) => {
     route(req, res, deps).catch((err: unknown) => {
+      const closing = drainIncomplete(req);
       if (err instanceof HubError) {
-        if (!res.headersSent) send(res, err.status, { code: err.code, message: err.message, ...err.extra });
+        if (!res.headersSent) send(res, err.status, { code: err.code, message: err.message, ...err.extra }, closing);
         return;
       }
       console.error(err);
-      if (!res.headersSent) send(res, 500, { code: "internal", message: "内部错误" });
+      if (!res.headersSent) send(res, 500, { code: "internal", message: "内部错误" }, closing);
     });
   });
 }

@@ -1,6 +1,33 @@
 import { formatLocal, parseLocal } from "../../shared/time";
 import type { TranslateFn } from "./i18n";
-import type { AnswerItem, Conversation, HubInfo, Member, MentionItem, Message, Participant, PlanDoc, Sender, Team, Todo } from "./types";
+import type {
+  AnswerItem,
+  Conversation,
+  HubInfo,
+  Member,
+  MentionItem,
+  Message,
+  Participant,
+  PlanDoc,
+  ProjectView,
+  Sender,
+  Team,
+  Todo,
+} from "./types";
+
+export type GuideKind = "submit" | "resubmit" | "review" | "question" | "plan" | "setup" | "error";
+
+export type BoardPendingItem = {
+  key: string;
+  team: Team;
+  conv: Conversation;
+  seq: number;
+  kind: "question" | "plan" | "setup" | "error";
+  title: string;
+  cta: string;
+  btnIc: string;
+  openSettingsTab?: "team";
+};
 
 export function hubText(status: string | undefined, t: TranslateFn): string {
   if (status === "connected") return t("hub.connected");
@@ -21,36 +48,12 @@ export function agentText(status: string | undefined, t: TranslateFn): string {
   return status || "";
 }
 
-export function todoLabel(status: string | undefined, t: TranslateFn): string {
-  if (status === "open") return t("todo.open");
-  if (status === "submitted") return t("todo.submitted");
-  if (status === "rejected") return t("todo.rejected");
-  if (status === "done") return t("todo.done");
-  if (status === "cancelled") return t("todo.cancelled");
-  return status || "";
-}
-
 export function msStatusLabel(status: string | undefined, t: TranslateFn): string {
   if (status === "pending") return t("ms.pending");
   if (status === "active") return t("ms.active");
   if (status === "done") return t("ms.done");
   if (status === "missed") return t("ms.missed");
   return status || "";
-}
-
-const PALETTE = ["#c9642a", "#3b6fd8", "#c44d86", "#1f8a74", "#6b5fd3", "#c98200", "#2a9f63", "#d64545", "#0e8aa8", "#6f6a62"];
-
-export function colorOf(id: string): string {
-  if (!id) return "#3d5a80";
-  if (id === "manager") return "#5c5ce0";
-  let hash = 0;
-  for (let i = 0; i < id.length; i += 1) hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
-  return PALETTE[hash % PALETTE.length];
-}
-
-export function initial(name: string): string {
-  const ch = String(name || "?").trim().slice(0, 1);
-  return /[a-z]/.test(ch) ? ch.toUpperCase() : ch;
 }
 
 export function memberBy(team: Team, id: string) {
@@ -61,6 +64,10 @@ export function memberBy(team: Team, id: string) {
 
 export function memberName(team: Team, id: string, t?: TranslateFn): string {
   return memberBy(team, id)?.display_name || (t ? t("common.member") : "Member");
+}
+
+export function todoOwnerName(team: Team, who: string, t: TranslateFn): string {
+  return who === "manager" ? "manager" : memberName(team, who, t);
 }
 
 export function isSelfAvatar(team: Team, conv: Conversation): boolean {
@@ -168,47 +175,19 @@ export function convTitle(team: Team, conv: Conversation, t: TranslateFn): strin
   return t("conv.default");
 }
 
-export type ConvFace = { id: string; name: string; ai: boolean };
-
-export function convFace(team: Team, conv: Conversation, t: TranslateFn): ConvFace | null {
-  if (conv.type === "group") return null;
-  if (isSelfAvatar(team, conv)) return { id: `avatar:${team.self_user_id}`, name: t("conv.myAvatar"), ai: true };
-  let id = "manager";
-  let name = "manager";
-  if (conv.type === "member_dm") {
-    const peer = (conv.participants || []).find((part) => part.kind === "member" && part.member_id !== team.self_user_id);
-    id = peer?.member_id || "";
-    name = memberName(team, id, t);
-  } else if (conv.type === "avatar_dm") {
-    const other = otherAvatar(team, conv);
-    const member = (conv.participants || []).find((part) => part.kind === "member");
-    if (other) {
-      id = other.member_id || "";
-      name = memberName(team, id, t);
-    } else if (isMineAvatar(team, conv)) {
-      id = member?.member_id || "";
-      name = memberName(team, id, t);
-    }
-  }
-  return { id, name, ai: id === "manager" };
-}
-
 export function convRank(team: Team, conv: Conversation, hubs: HubInfo[]): number {
-  if (conv.type === "group") return 0;
-  if (isSelfAvatar(team, conv)) return 1;
-  if (conv.type === "manager_dm" && !conv.readonly && isAdmin(team, hubs)) return 1;
-  if (conv.readonly || isMineAvatar(team, conv)) return 5;
-  if (conv.type === "manager_dm" && !conv.readonly) return 2;
-  if (conv.type === "member_dm") {
-    const peer = dmPeer(team, conv);
-    const admin = adminMember(team);
-    if (admin && peer && peer.member_id === admin.user_id) return 2;
-    return 3;
-  }
-  return 3;
+  if (isSelfAvatar(team, conv)) return 0;
+  if (conv.type === "manager_dm" && !conv.readonly && isAdmin(team, hubs)) return 0;
+  if (conv.type === "group") return 1;
+  if (conv.readonly || isMineAvatar(team, conv)) return 3;
+  return 2;
 }
 
 export type ConvRow = { key: string; convs: Conversation[] };
+
+export function rowIsAi(row: ConvRow): boolean {
+  return row.key === "self" || row.key === "mgr";
+}
 
 export function rowTitle(team: Team, row: ConvRow, t: TranslateFn): string {
   if (row.key === "self") return t("conv.myAvatar");
@@ -218,7 +197,48 @@ export function rowTitle(team: Team, row: ConvRow, t: TranslateFn): string {
   return conv ? convTitle(team, conv, t) : t("conv.default");
 }
 
-export function teamRows(team: Team, hubs: HubInfo[]): ConvRow[] {
+function stampMs(value: string | undefined, off: number): number {
+  if (!value) return 0;
+  try {
+    return parseLocal(value, off);
+  } catch {
+    return 0;
+  }
+}
+
+export function rowLastMsg(
+  row: ConvRow,
+  messagesByConv: Record<string, Message[]>,
+): { msg: Message | null; conv: Conversation | null } {
+  let latest: Message | null = null;
+  let latestConv: Conversation | null = null;
+  for (const conv of row.convs) {
+    const list = messagesByConv[conv.conversation_id] || [];
+    const last = list[list.length - 1];
+    if (last && (!latest || String(last.created_at) > String(latest.created_at))) {
+      latest = last;
+      latestConv = conv;
+    }
+  }
+  return { msg: latest, conv: latestConv };
+}
+
+function rowLastStamp(row: ConvRow, off: number, messagesByConv: Record<string, Message[]>): number {
+  let max = 0;
+  for (const conv of row.convs) {
+    const list = messagesByConv[conv.conversation_id] || [];
+    const last = list[list.length - 1];
+    const ts = last ? stampMs(last.created_at, off) : 0;
+    if (ts > max) max = ts;
+  }
+  return max;
+}
+
+export function teamRows(
+  team: Team,
+  hubs: HubInfo[],
+  messagesByConv: Record<string, Message[]> = {},
+): ConvRow[] {
   const groups = new Map<string, ConvRow>();
   for (const conv of team.conversations || []) {
     const key = rowKey(team, conv, hubs);
@@ -229,12 +249,22 @@ export function teamRows(team: Team, hubs: HubInfo[]): ConvRow[] {
   return [...groups.values()].sort((a, b) => {
     const ra = Math.min(...a.convs.map((conv) => convRank(team, conv, hubs)));
     const rb = Math.min(...b.convs.map((conv) => convRank(team, conv, hubs)));
-    return ra - rb;
+    if (ra !== rb) return ra - rb;
+    return rowLastStamp(b, team.utc_offset, messagesByConv) - rowLastStamp(a, team.utc_offset, messagesByConv);
   });
 }
 
-export function rowUnread(row: ConvRow): number {
-  return row.convs.reduce((sum, conv) => sum + unread(conv), 0);
+export function rowUnread(row: ConvRow, activeConvId = ""): number {
+  return row.convs.reduce((sum, conv) => (
+    conv.conversation_id === activeConvId ? sum : sum + unread(conv)
+  ), 0);
+}
+
+export function teamChatUnread(team: Team, hubs: HubInfo[], activeConvId = ""): { live: number; ro: number } {
+  const rows = teamRows(team, hubs);
+  const live = rows.filter((row) => !row.key.startsWith("ro:")).reduce((n, row) => n + rowUnread(row, activeConvId), 0);
+  const ro = rows.filter((row) => row.key.startsWith("ro:")).reduce((n, row) => n + rowUnread(row, activeConvId), 0);
+  return { live, ro };
 }
 
 export function pickRowConv(team: Team, row: ConvRow, currentId: string): Conversation | null {
@@ -256,7 +286,7 @@ export function unread(conv: Conversation): number {
 export function lamp(status?: string): string {
   if (status === "connected") return "ok";
   if (status === "failed") return "fail";
-  return "";
+  return "warn";
 }
 
 const LOCAL_TIME = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/;
@@ -309,6 +339,29 @@ export function daysLeft(value: string | undefined, off: number, t: TranslateFn)
   }
 }
 
+export function remainText(value: string | undefined, off: number, t: TranslateFn): string {
+  if (!value) return "";
+  let at: number;
+  try {
+    at = parseLocal(value, off);
+  } catch {
+    return "";
+  }
+  if (!Number.isFinite(at)) return "";
+  const diff = at - Date.now();
+  const abs = Math.abs(diff);
+  const DAY = 86_400_000;
+  const HOUR = 3_600_000;
+  if (diff > 0) {
+    if (abs >= DAY) return t("time.leftDays", { n: Math.floor(abs / DAY) });
+    if (abs >= HOUR) return t("time.leftHours", { n: Math.floor(abs / HOUR) });
+    return t("time.leftMins", { n: Math.max(1, Math.ceil(abs / 60_000)) });
+  }
+  if (abs >= DAY) return t("time.overdueDays", { n: Math.floor(abs / DAY) });
+  if (abs >= HOUR) return t("time.overdueHours", { n: Math.floor(abs / HOUR) });
+  return t("time.overdueMins", { n: Math.max(1, Math.ceil(abs / 60_000)) });
+}
+
 export function isLate(todo: Todo, off: number): boolean {
   if (todo.status === "done" || todo.status === "cancelled") return false;
   try {
@@ -347,9 +400,14 @@ function buildAgentInfo(
   enabled: boolean,
   online: boolean,
   status: string,
+  isOwner: boolean,
   t: TranslateFn,
 ): ConvAgentInfo {
   if (!enabled) return { tone: "off", icon: "minus-circle", text: t("agentBar.disabled", { name }) };
+  if (!isOwner) {
+    if (!online || status === "offline") return { tone: "off", icon: "minus-circle", text: t("agentBar.offline", { name }) };
+    return { tone: "idle", icon: "check-circle", text: t("agentBar.online", { name }) };
+  }
   if (status === "running") return { tone: "working", icon: "circle-notch spin", text: t("agentBar.running", { name }) };
   if (status === "queued") return { tone: "working", icon: "circle-notch spin", text: t("agentBar.queued", { name }) };
   if (status === "error") return { tone: "error", icon: "warning-circle", text: t("agentBar.error", { name }) };
@@ -366,8 +424,9 @@ export function convAgentInfo(
   if (!team || !conv || conv.closed || conv.type === "member_dm") return null;
   if (conv.type === "manager_dm" || conv.type === "group") {
     const enabled = Boolean(team.manager?.enabled);
-    const adminOn = isAdmin(team, hubs) ? team.hub_status === "connected" : Boolean(adminMember(team)?.online);
-    return buildAgentInfo("manager", enabled, adminOn, team.manager?.status || "idle", t);
+    const mine = isAdmin(team, hubs);
+    const adminOn = mine ? team.hub_status === "connected" : Boolean(adminMember(team)?.online);
+    return buildAgentInfo("manager", enabled, adminOn, team.manager?.status || "idle", mine, t);
   }
   if (conv.type === "avatar_dm" || conv.type === "manager_avatar") {
     const avatar = (conv.participants || []).find((part) => part.kind === "avatar");
@@ -378,8 +437,8 @@ export function convAgentInfo(
     const name = mine ? t("conv.myAvatar") : t("conv.memberAvatar", { name: memberName(team, ownerId, t) });
     const enabled = mine ? Boolean(team.avatar?.enabled) : Boolean(owner?.avatar_enabled);
     const online = mine ? team.hub_status === "connected" : Boolean(owner?.online);
-    const status = mine ? (team.avatar?.status || "idle") : (owner?.avatar_status || "idle");
-    return buildAgentInfo(name, enabled, online, status, t);
+    const status = mine ? (team.avatar?.status || "idle") : "idle";
+    return buildAgentInfo(name, enabled, online, status, mine, t);
   }
   return null;
 }
@@ -394,8 +453,13 @@ export function senderName(team: Team, sender: Sender, t: TranslateFn): string {
   return "";
 }
 
-export function canEnableAvatar(cli: boolean, dir: string): boolean {
-  return !!(cli && dir.trim());
+export function isRightSideMsg(team: Team, conv: Conversation, sender: Sender, hubs: HubInfo[]): boolean {
+  const isRo = Boolean(conv.readonly || (isMineAvatar(team, conv) && !isSelfAvatar(team, conv)));
+  if (isRo) {
+    if (isAdmin(team, hubs)) return sender.kind === "manager";
+    return sender.kind === "avatar" && sender.member_id === team.self_user_id;
+  }
+  return sender.kind === "member" && sender.member_id === team.self_user_id;
 }
 
 export function chosenText(item: AnswerItem | undefined, t: TranslateFn): string {
@@ -405,10 +469,39 @@ export function chosenText(item: AnswerItem | undefined, t: TranslateFn): string
   return parts.join(t("common.listSep"));
 }
 
-export function deliverablesOf(plan: PlanDoc): { name: string; need: boolean }[] {
+export function clipText(text: string, max: number): string {
+  const value = String(text || "").replace(/\s+/g, " ").trim();
+  return value.length <= max ? value : `${value.slice(0, max)}…`;
+}
+
+export function msgPreview(msg: Message, self: boolean, t: TranslateFn): string {
+  const sep = t("common.listSep");
+  if (msg.text) return String(msg.text).replace(/\s+/g, " ").trim();
+  if (msg.kind === "question_card") return (msg.payload?.questions || []).map((question) => question.q || "").join(" ");
+  if (msg.kind === "answer") {
+    const parts = (msg.payload?.answers || []).map((answer) => chosenText(answer, t)).filter(Boolean);
+    return parts.join(sep) || t("rail.answerPreview");
+  }
+  if (msg.kind === "plan_confirm") return msg.payload?.name || t("rail.planPreview");
+  if (msg.kind === "agent_setup") return t("feed.setupAgentHeading", { who: self ? "avatar" : "manager" });
+  if (msg.kind === "agent_error") return [msg.payload?.reason, msg.payload?.wake].filter(Boolean).join(" ") || t("feed.managerErrorHeading");
+  return (msg.files || []).map((file) => file.name).join(sep);
+}
+
+export function deliverablesOf(plan: PlanDoc): { id: string; name: string; description: string; need: boolean }[] {
   return [
-    ...(plan.required_deliverables || []).map((item) => ({ name: item.name, need: true })),
-    ...(plan.optional_deliverables || []).map((item) => ({ name: item.name, need: false })),
+    ...(plan.required_deliverables || []).map((item, idx) => ({
+      id: item.id || `req-${idx}:${item.name}`,
+      name: item.name,
+      description: (item.description || "").trim(),
+      need: true,
+    })),
+    ...(plan.optional_deliverables || []).map((item, idx) => ({
+      id: item.id || `opt-${idx}:${item.name}`,
+      name: item.name,
+      description: (item.description || "").trim(),
+      need: false,
+    })),
   ];
 }
 
@@ -453,55 +546,247 @@ export function pendingCards(
   });
 }
 
-export type Segment = { at: boolean; text: string };
-
-export function richSegments(text: string, team: Team): Segment[] {
-  const names = (team.members || []).map((item) => item.display_name)
-    .concat((team.former_members || []).map((item) => item.display_name))
-    .filter(Boolean);
-  names.sort((a, b) => b.length - a.length);
-  const keys = names.includes("manager") ? names : names.concat("manager");
-  const out: Segment[] = [];
-  let plain = "";
-  const flush = () => {
-    if (!plain) return;
-    out.push({ at: false, text: plain });
-    plain = "";
-  };
-  for (let i = 0; i < text.length;) {
-    const hit = text[i] === "@" ? keys.find((name) => text.startsWith(name, i + 1)) : undefined;
-    if (hit) {
-      flush();
-      out.push({ at: true, text: `@${hit}` });
-      i += hit.length + 1;
-      continue;
+export function convPendingList(
+  team: Team,
+  conv: Conversation,
+  messages: Message[],
+  hubs: HubInfo[],
+  plan: PlanDoc | null,
+  planLoaded: boolean,
+  t: TranslateFn,
+): BoardPendingItem[] {
+  if (conv.readonly || conv.closed) return [];
+  const items: BoardPendingItem[] = [];
+  const admin = isAdmin(team, hubs);
+  const planMsgs = messages.filter((m) => m.kind === "plan_confirm" && m.payload);
+  const latestPlanSeq = planMsgs.length ? Math.max(...planMsgs.map((m) => m.seq)) : null;
+  for (const msg of messages) {
+    if (msg.kind === "question_card" && msg.payload?.questions) {
+      const answered = messages.some((m) => m.kind === "answer" && m.payload?.card_id === msg.message_id);
+      if (!answered) {
+        const firstQ = msg.payload.questions[0]?.q || t("feed.managerQuestion");
+        items.push({
+          key: `pending:${team.team_id}:${conv.conversation_id}:${msg.seq}`,
+          team,
+          conv,
+          seq: msg.seq,
+          kind: "question",
+          title: firstQ,
+          cta: t("board.goAnswer"),
+          btnIc: "ph-chat-circle-text",
+        });
+      }
+    } else if (msg.kind === "plan_confirm" && msg.payload && latestPlanSeq !== null && msg.seq === latestPlanSeq) {
+      if (admin && planLoaded && !isPlanDone(Number(msg.payload.version) || 0, plan)) {
+        items.push({
+          key: `pending:${team.team_id}:${conv.conversation_id}:${msg.seq}`,
+          team,
+          conv,
+          seq: msg.seq,
+          kind: "plan",
+          title: t("board.planDraftPending", { version: msg.payload.version || 1 }),
+          cta: t("board.goConfirm"),
+          btnIc: "ph-file-text",
+        });
+      }
+    } else if (msg.kind === "agent_setup") {
+      const who = isSelfAvatar(team, conv) ? "avatar" : "manager";
+      const ag = who === "avatar" ? team.avatar : team.manager;
+      if (!(ag?.enabled && ag.dir?.trim())) {
+        items.push({
+          key: `pending:${team.team_id}:${conv.conversation_id}:${msg.seq}`,
+          team,
+          conv,
+          seq: msg.seq,
+          kind: "setup",
+          title: t("board.setupPending", { who }),
+          cta: t("board.goSetup"),
+          btnIc: "ph-power",
+          openSettingsTab: "team",
+        });
+      }
+    } else if (msg.kind === "agent_error" && !msg.payload?.retried) {
+      items.push({
+        key: `pending:${team.team_id}:${conv.conversation_id}:${msg.seq}`,
+        team,
+        conv,
+        seq: msg.seq,
+        kind: "error",
+        title: t("board.errorPending"),
+        cta: t("board.goRetry"),
+        btnIc: "ph-wrench",
+      });
     }
-    plain += text[i];
-    i += 1;
   }
-  flush();
+  return items;
+}
+
+export function teamPendingItems(
+  team: Team,
+  messagesByConv: Record<string, Message[]>,
+  hubs: HubInfo[],
+  plan: PlanDoc | null,
+  planLoaded: boolean,
+  t: TranslateFn,
+): BoardPendingItem[] {
+  const out: BoardPendingItem[] = [];
+  for (const conv of team.conversations || []) {
+    if (conv.readonly || conv.closed) continue;
+    const list = messagesByConv[conv.conversation_id] || [];
+    out.push(...convPendingList(team, conv, list, hubs, plan, planLoaded, t));
+  }
   return out;
 }
 
-function hasMention(text: string, name: string): boolean {
-  const needle = `@${name}`;
-  let from = 0;
-  while (from < text.length) {
-    const at = text.indexOf(needle, from);
-    if (at < 0) return false;
-    const next = text[at + needle.length];
-    if (!next || /\s/.test(next)) return true;
-    from = at + needle.length;
-  }
+export function isActionableTodo(team: Team, hubs: HubInfo[], todo: Todo | undefined): boolean {
+  if (!todo || todo.status === "done" || todo.status === "cancelled") return false;
+  if (todo.assignee === team.self_user_id) return true;
+  if (isAdmin(team, hubs) && todo.status === "submitted") return true;
   return false;
+}
+
+export function teamActionCount(
+  team: Team,
+  hubs: HubInfo[],
+  project: ProjectView | undefined,
+  planLoaded: boolean,
+  messagesByConv: Record<string, Message[]>,
+  t: TranslateFn,
+): number {
+  const todos = (project?.progress?.todos || []).filter((todo) => isActionableTodo(team, hubs, todo)).length;
+  const cards = teamPendingItems(team, messagesByConv, hubs, project?.plan ?? null, planLoaded, t).length;
+  return todos + cards;
+}
+
+export function findTodoSubmission(
+  team: Team,
+  todo: Todo | undefined,
+  messagesByConv: Record<string, Message[]>,
+): { conv: Conversation; seq: number } | null {
+  const wanted = new Set(todo?.files || []);
+  if (!wanted.size) return null;
+  const convs = [...(team.conversations || [])].sort((a, b) => Number(!!a.readonly) - Number(!!b.readonly));
+  for (const conv of convs) {
+    const msgs = messagesByConv[conv.conversation_id] || [];
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      const msg = msgs[i];
+      if ((msg.files || []).some((file) => wanted.has(file.file_id) || wanted.has(file.name))) {
+        return { conv, seq: msg.seq };
+      }
+    }
+  }
+  return null;
+}
+
+export function latestDraftVersion(team: Team, messagesByConv: Record<string, Message[]>): number {
+  let maxVer = 0;
+  for (const conv of team.conversations || []) {
+    for (const msg of messagesByConv[conv.conversation_id] || []) {
+      if (msg.kind === "plan_confirm" && msg.payload) {
+        const v = Number(msg.payload.version) || 0;
+        if (v > maxVer) maxVer = v;
+      }
+    }
+  }
+  return maxVer;
+}
+
+export function mentionKeys(team: Team): string[] {
+  const set = new Set<string>(["manager"]);
+  for (const item of team.members || []) {
+    if (item.display_name) set.add(item.display_name);
+  }
+  for (const item of team.former_members || []) {
+    if (item.display_name) set.add(item.display_name);
+  }
+  return [...set].sort((a, b) => b.length - a.length);
+}
+
+export function matchMentionAt(src: string, at: number, keys: string[]): string | null {
+  if (src[at] !== "@") return null;
+  const prev = at > 0 ? src[at - 1] : "";
+  if (prev && /[A-Za-z0-9_]/.test(prev)) return null;
+  for (const name of keys) {
+    if (!src.startsWith(name, at + 1)) continue;
+    const next = src[at + 1 + name.length];
+    if (!next || !/[\p{L}\p{N}_-]/u.test(next)) return name;
+  }
+  return null;
+}
+
+function mentionedNames(text: string, keys: string[]): Set<string> {
+  const hit = new Set<string>();
+  if (!keys.length || !text.includes("@")) return hit;
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  let fenceCh = "";
+  let fenceLen = 0;
+  for (const line of lines) {
+    const trimmed = line.replace(/^[ \t]{0,3}/, "");
+    if (fenceCh) {
+      if (trimmed.startsWith(fenceCh.repeat(fenceLen)) && new RegExp(`^\\${fenceCh}+[ \\t]*$`).test(trimmed)) {
+        fenceCh = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const open = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (open && (open[1][0] === "~" || !trimmed.slice(open[1].length).includes("`"))) {
+      fenceCh = open[1][0];
+      fenceLen = open[1].length;
+      continue;
+    }
+    let i = 0;
+    while (i < line.length) {
+      if (line[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (line[i] === "`") {
+        let ticks = 1;
+        while (line[i + ticks] === "`") ticks += 1;
+        let j = i + ticks;
+        let closed = -1;
+        while (j < line.length) {
+          if (line[j] === "`") {
+            let run = 1;
+            while (line[j + run] === "`") run += 1;
+            if (run === ticks) {
+              closed = j + run;
+              break;
+            }
+            j += run;
+            continue;
+          }
+          j += 1;
+        }
+        if (closed > 0) {
+          i = closed;
+          continue;
+        }
+        i += ticks;
+        continue;
+      }
+      if (line[i] === "@") {
+        const matched = matchMentionAt(line, i, keys);
+        if (matched) {
+          hit.add(matched);
+          i += matched.length + 1;
+          continue;
+        }
+      }
+      i += 1;
+    }
+  }
+  return hit;
 }
 
 export function mentionsIn(text: string, team: Team, conv: Conversation): string[] {
   const ids: string[] = [];
   const parts = conv.participants || [];
-  if (parts.some((part) => part.kind === "manager") && hasMention(text, "manager")) ids.push("manager");
+  const matched = mentionedNames(text, mentionKeys(team));
+  if (parts.some((part) => part.kind === "manager") && matched.has("manager")) ids.push("manager");
   for (const member of team.members || []) {
-    if (!hasMention(text, member.display_name)) continue;
+    if (!matched.has(member.display_name)) continue;
     if (parts.some((part) => part.kind === "member" && part.member_id === member.user_id)) ids.push(member.user_id);
   }
   return ids;
@@ -526,6 +811,7 @@ export function normalizeTeam(raw: Team): Team {
     ...raw,
     language: raw.language === "zh-CN" ? "zh-CN" : "en",
     members: raw.members || [],
+    invites: raw.invites || [],
     former_members: raw.former_members || [],
     conversations: raw.conversations || [],
     avatar: {

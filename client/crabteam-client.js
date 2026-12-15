@@ -158,10 +158,32 @@ function realOrResolve(p, platform) {
   const pm = pathFor(platform);
   const resolved = pm.resolve(p);
   if (platform !== process.platform) return resolved;
-  try {
-    return fsSync.realpathSync(p);
-  } catch {
-    return resolved;
+  let current = resolved;
+  const tail = [];
+  let hops = 0;
+  for (;;) {
+    try {
+      const real = fsSync.realpathSync(current);
+      return tail.length ? pm.join(real, ...tail.reverse()) : real;
+    } catch {
+      // realpathSync 对悬空软链接同样抛 ENOENT，需先用 lstatSync 识别并展开链接目标以防绕过黑名单与目录重叠校验
+      let st = null;
+      try {
+        st = fsSync.lstatSync(current);
+      } catch {
+        st = null;
+      }
+      if (st && st.isSymbolicLink()) {
+        if (hops >= 32) throw HubFailure(400, "path_forbidden", "软链接层数过多");
+        hops += 1;
+        current = pm.resolve(pm.dirname(current), fsSync.readlinkSync(current));
+        continue;
+      }
+      const parent = pm.dirname(current);
+      if (parent === current) return resolved;
+      tail.push(pm.basename(current));
+      current = parent;
+    }
   }
 }
 
@@ -183,10 +205,42 @@ function forbiddenDirs(platform, home, env) {
     dirs.push("/bin", "/sbin", "/usr", "/etc", "/var", "/boot", "/dev", "/proc", "/sys", "/lib", "/lib64");
     if (!samePath(home, "/root", platform)) dirs.push("/root");
   }
-  dirs.push(pm.join(home, ".ssh"), pm.join(home, ".gnupg"));
+  dirs.push(
+    pm.join(home, ".ssh"),
+    pm.join(home, ".gnupg"),
+    pm.join(home, ".aws"),
+    pm.join(home, ".kube"),
+    pm.join(home, ".docker"),
+    pm.join(home, ".config"),
+    pm.join(home, ".local"),
+    pm.join(home, ".claude"),
+    pm.join(home, ".codex"),
+    pm.join(home, ".cursor"),
+    pm.join(home, ".gemini"),
+  );
   if (platform === "darwin") dirs.push(pm.join(home, "Library"), pm.join(home, "Library", "Keychains"));
   if (platform === "win32") dirs.push(pm.join(home, "AppData"));
   return dirs;
+}
+
+function isClientInternalDir(raw, opts) {
+  const platform = (opts && opts.platform) || process.platform;
+  const pm = pathFor(platform);
+  const target = realOrResolve(raw, platform);
+  const scriptDir = realOrResolve((opts && opts.scriptDir) || __dirname, platform);
+  const skillsDir = realOrResolve(pm.join(scriptDir, "skills"), platform);
+  if (isInsidePath(scriptDir, target, platform)) return true;
+  if (isInsidePath(target, skillsDir, platform) || isInsidePath(skillsDir, target, platform)) return true;
+  const rawData = opts && opts.dataDir !== undefined ? opts.dataDir : dataDir;
+  if (rawData) {
+    const clientData = realOrResolve(rawData, platform);
+    const wsRoot = realOrResolve(pm.join(rawData, "workspaces"), platform);
+    if (isInsidePath(clientData, target, platform)) return true;
+    if (isInsidePath(target, clientData, platform)) {
+      if (!isInsidePath(target, wsRoot, platform) || samePath(target, wsRoot, platform)) return true;
+    }
+  }
+  return false;
 }
 
 function isForbiddenDir(raw, opts) {
@@ -235,20 +289,46 @@ function toAgent(workdir, localPath) {
 
 async function resolveInside(workdir, localPath) {
   const root = await fs.realpath(workdir);
-  const rel = path.relative(path.resolve(workdir), path.resolve(localPath));
+  const rawRoot = path.resolve(workdir);
+  const full = path.resolve(localPath);
+  let rel = path.relative(rawRoot, full);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) rel = path.relative(root, full);
   if (rel.startsWith("..") || path.isAbsolute(rel)) throw HubFailure(400, "path_forbidden", "路径超出工作目录");
-  const parts = rel ? rel.split(path.sep).filter(Boolean) : [];
+  const queue = rel ? rel.split(path.sep).filter(Boolean) : [];
   let current = root;
-  for (let i = 0; i < parts.length; i += 1) {
-    const next = path.join(current, parts[i]);
+  let hops = 0;
+  while (queue.length > 0) {
+    const part = queue.shift();
+    if (!part || part === ".") continue;
+    const next = path.resolve(current, part);
+    if (!isInsidePath(next, root, process.platform)) throw HubFailure(400, "path_forbidden", "路径超出工作目录");
     try {
       const real = await fs.realpath(next);
       if (!isInsidePath(real, root, process.platform)) throw HubFailure(400, "path_forbidden", "路径超出工作目录");
       current = real;
     } catch (err) {
       if (err && err.code === "path_forbidden") throw err;
+      if (err && err.code === "ELOOP") throw HubFailure(400, "path_forbidden", "路径超出工作目录");
       if (err && err.code === "ENOENT") {
-        current = path.join(current, ...parts.slice(i));
+        // realpath 对悬空软链接返回 ENOENT，必须经 lstat 区分不存在路径与悬空软链接，防止越界写入外部路径或只读分区
+        let st = null;
+        try {
+          st = await fs.lstat(next);
+        } catch (statErr) {
+          if (!statErr || statErr.code !== "ENOENT") throw statErr;
+        }
+        if (st && st.isSymbolicLink()) {
+          if (hops >= 32) throw HubFailure(400, "path_forbidden", "路径超出工作目录");
+          hops += 1;
+          const jumped = path.resolve(path.dirname(next), await fs.readlink(next));
+          if (!isInsidePath(jumped, root, process.platform)) throw HubFailure(400, "path_forbidden", "路径超出工作目录");
+          const jumpedRel = path.relative(root, jumped);
+          if (jumpedRel) queue.unshift(...jumpedRel.split(path.sep).filter(Boolean));
+          current = root;
+          continue;
+        }
+        if (queue.some((item) => item === "..")) throw HubFailure(400, "path_forbidden", "路径超出工作目录");
+        current = path.join(next, ...queue);
         if (!isInsidePath(current, root, process.platform)) throw HubFailure(400, "path_forbidden", "路径超出工作目录");
         return current;
       }
@@ -499,7 +579,6 @@ function ensureRuntime(teamId) {
       synced: false,
       attempt: 0,
       snapshot: null,
-      managerStatus: "idle",
       avatarStatus: "idle",
       avatarError: "",
       nextWakeAt: "",
@@ -564,7 +643,10 @@ async function forgetNow(teamId, reason) {
   const rt = runtime.get(teamId);
   if (rt && rt.run) rt.run.stop = true;
   const slot = wakes.get(teamId);
-  if (slot) slot.items = [];
+  if (slot) {
+    slot.items = [];
+    slot.checkBriefs = false;
+  }
   teams = teams.filter((item) => item.team_id !== teamId);
   runtime.delete(teamId);
   await save();
@@ -657,7 +739,7 @@ async function hubJson(cred, opts, retry = true) {
   const res = await request(cred, opts);
   const parsed = await readJsonResponse(res);
   if (res.status === 401 && parsed.code === "token_expired" && retry && cred) {
-    await refresh(cred);
+    if (cred.access_token === usedToken) await refresh(cred);
     return hubJson(cred, opts, false);
   }
   if (res.status === 401 && parsed.code === "token_revoked" && cred) {
@@ -674,7 +756,7 @@ async function hubRaw(cred, opts, retry = true) {
   if (res.status === 401 && retry && cred) {
     const parsed = await readJsonResponse(res);
     if (parsed.code === "token_expired") {
-      await refresh(cred);
+      if (cred.access_token === usedToken) await refresh(cred);
       return hubRaw(cred, opts, false);
     }
     if (parsed.code === "token_revoked") {
@@ -721,7 +803,6 @@ async function pullSync(team, run) {
     return;
   }
   rt.snapshot = row;
-  rt.managerStatus = row.manager_status || "idle";
   if (team.mode === "cloud") {
     const self = (row.members || []).find((member) => member.user_id === team.user_id);
     if (self && self.avatar_status) rt.avatarStatus = self.avatar_status;
@@ -778,18 +859,13 @@ async function applyEvents(team, run, events) {
     if (ev.type === "agent.call") {
       agentCall = true;
     } else if (ev.type === "agent.changed") {
-      if (ev.agent_type === "manager") {
-        rt.managerStatus = ev.status || "idle";
-        if (rt.snapshot) rt.snapshot.manager_status = rt.managerStatus;
-      } else if (!ev.agent_type || ev.agent_type === "avatar") {
-        if (!ev.user_id || ev.user_id === team.user_id) {
-          rt.avatarStatus = ev.status || rt.avatarStatus || "idle";
-          if (ev.error !== undefined) rt.avatarError = ev.error || "";
-          if (ev.next_wake_at !== undefined) rt.nextWakeAt = typeof ev.next_wake_at === "string" ? ev.next_wake_at : "";
-        }
-        if (rt.snapshot && ev.user_id) {
+      if ((!ev.agent_type || ev.agent_type === "avatar") && (!ev.user_id || ev.user_id === team.user_id)) {
+        rt.avatarStatus = ev.status || rt.avatarStatus || "idle";
+        if (ev.error !== undefined) rt.avatarError = ev.error || "";
+        if (ev.next_wake_at !== undefined) rt.nextWakeAt = typeof ev.next_wake_at === "string" ? ev.next_wake_at : "";
+        if (rt.snapshot) {
           rt.snapshot.members = (rt.snapshot.members || []).map((member) => (
-            member.user_id === ev.user_id ? { ...member, avatar_status: ev.status || "idle" } : member
+            member.user_id === team.user_id ? { ...member, avatar_status: rt.avatarStatus } : member
           ));
         }
       }
@@ -827,6 +903,9 @@ async function applyEvents(team, run, events) {
     return;
   }
   for (const item of pulled) considerAvatar(team, item.conversationId, item.messages);
+  if (events.some((ev) => ev.type === "project.changed" || ev.type === "member.changed" || ev.type === "team.changed")) {
+    kickAvatarBriefs(team);
+  }
   await drainAvatar(team, run);
   emit("state", {});
 }
@@ -855,6 +934,10 @@ async function syncLoop(team, run) {
         rt.hubStatus = "connected";
         rt.attempt = 0;
         if (team.mode === "cloud") await pullAgentCalls(team);
+        else {
+          kickAvatarBriefs(team);
+          await drainAvatar(team, run);
+        }
         emit("state", {});
         continue;
       }
@@ -993,23 +1076,17 @@ async function applyAdminEvents(admin, run, events) {
     if (ev.type === "agent.call") {
       agentCall = true;
     } else if (ev.type === "agent.changed") {
-      if (ev.team_id) {
+      if (ev.team_id && (!ev.agent_type || ev.agent_type === "manager")) {
         const snap = rt.snapshots.get(ev.team_id);
-        if (!ev.agent_type || ev.agent_type === "manager") {
-          const prev = rt.agentStatus.get(ev.team_id) || {};
-          rt.agentStatus.set(ev.team_id, {
-            status: ev.status || "idle",
-            error: ev.error !== undefined ? (ev.error || "") : (prev.error || ""),
-            next_wake_at: ev.next_wake_at !== undefined
-              ? (typeof ev.next_wake_at === "string" ? ev.next_wake_at : "")
-              : (prev.next_wake_at || ""),
-          });
-          if (snap) snap.manager_status = ev.status || "idle";
-        } else if (ev.agent_type === "avatar" && ev.user_id && snap) {
-          snap.members = (snap.members || []).map((member) => (
-            member.user_id === ev.user_id ? { ...member, avatar_status: ev.status || "idle" } : member
-          ));
-        }
+        const prev = rt.agentStatus.get(ev.team_id) || {};
+        rt.agentStatus.set(ev.team_id, {
+          status: ev.status || "idle",
+          error: ev.error !== undefined ? (ev.error || "") : (prev.error || ""),
+          next_wake_at: ev.next_wake_at !== undefined
+            ? (typeof ev.next_wake_at === "string" ? ev.next_wake_at : "")
+            : (prev.next_wake_at || ""),
+        });
+        if (snap) snap.manager_status = ev.status || "idle";
       }
     } else if (ev.type === "message.new") {
       const known = patchSnapshot(rt, ev.team_id, ev.conversation_id, ev.seq, "last_seq");
@@ -1044,9 +1121,9 @@ async function applyAdminEvents(admin, run, events) {
   for (const teamId of projectTeams) {
     const mgr = managers[teamId];
     if (!mgr || !managerEnabled(teamId) || run.stop) continue;
+    wakeTeams.add(teamId);
     try {
-      const project = await loadProject(admin, teamId);
-      if (dueTimePoints(project, mgr.last_time_wake_at, Date.now(), offsetOf(teamId)).length) wakeTeams.add(teamId);
+      await loadProject(admin, teamId);
     } catch {
       /* 下次唤醒再读 */
     }
@@ -1156,7 +1233,7 @@ async function drainAvatar(team, run) {
 function enqueueWake(team, messages) {
   let slot = wakes.get(team.team_id);
   if (!slot) {
-    slot = { items: [], busy: false };
+    slot = { items: [], checkBriefs: false, busy: false };
     wakes.set(team.team_id, slot);
   }
   const seen = new Set(slot.items.map((item) => item.message_id));
@@ -1174,22 +1251,38 @@ function enqueueWake(team, messages) {
   if (!slot.busy && slot.items.length) runWake(team.team_id);
 }
 
-function wakeText(team, items) {
+function kickAvatarBriefs(team) {
+  if (!team || team.mode === "cloud") return;
+  if (!avatarEnabled(team) || !team.cli || !team.cli.argv.length) return;
+  let slot = wakes.get(team.team_id);
+  if (!slot) {
+    slot = { items: [], checkBriefs: false, busy: false };
+    wakes.set(team.team_id, slot);
+  }
+  slot.checkBriefs = true;
+  if (!slot.busy) runWake(team.team_id);
+}
+
+function wakeText(team, items, todoBriefs, selfConvId, managerDmId) {
   const off = offsetOf(team.team_id);
   const lang = languageOf(team.team_id);
+  const briefs = Array.isArray(todoBriefs) ? todoBriefs : [];
   return JSON.stringify({
     team_id: team.team_id,
     now: formatLocal(Date.now(), off),
     timezone: offsetLabel(off),
     language: lang,
     avatar_dir: team.avatar.dir,
+    self_conversation_id: selfConvId || "",
+    manager_dm_id: managerDmId || "",
     reply: {
       method: "POST",
       url: `http://127.0.0.1:${listenPort}/agent/reply`,
       body: { team_id: team.team_id, conversation_id: "<conversation_id>", text: "<回复正文>" },
     },
-    note: `工作目录根下 system/ 可写（system/skills/builtin 只读）、data/ 只读。用 reply 接口回复。命令输出不会写进会话。涉及本地文件与任务进展时只根据实际内容回答。${languageNote(lang)}`,
+    note: `工作目录根下 tasks/ 与 system/ 可写（system/skills/builtin 只读）、data/ 只读。用 reply 接口回复文本，向 manager 代交交付物用 POST /agent/submit_deliverable。命令输出不会写进会话。涉及本地文件与任务进展时只根据实际内容回答。${languageNote(lang)}`,
     messages: items,
+    todo_briefs: briefs,
   });
 }
 
@@ -1245,14 +1338,38 @@ async function runWake(teamId) {
   const rt = ensureRuntime(teamId);
   let failed = false;
   try {
-    while (slot.items.length) {
+    while (slot.items.length || slot.checkBriefs) {
       const team = findTeam(teamId);
       if (!team || !avatarEnabled(team) || !team.cli) {
         slot.items = [];
+        slot.checkBriefs = false;
         break;
       }
+      let todoBriefs = [];
+      let selfConvId = "";
+      let managerDmId = "";
+      if (slot.checkBriefs) {
+        if (rt.hubStatus === "connected") {
+          slot.checkBriefs = false;
+          const pending = await hubJson(team, { path: `/v1/teams/${encodeURIComponent(teamId)}/avatar/pending` });
+          todoBriefs = Array.isArray(pending.todo_briefs) ? pending.todo_briefs : [];
+          selfConvId = String(pending.self_conversation_id || "");
+          managerDmId = String(pending.manager_dm_id || "");
+        }
+      }
       const batch = slot.items.splice(0, 20);
-      const argv = team.cli.argv.map((item) => item.split("{msg}").join(wakeText(team, batch)));
+      if (!batch.length && !todoBriefs.length) continue;
+      const convs = (rt.snapshot && rt.snapshot.conversations) || [];
+      if (!selfConvId) {
+        const selfC = selfAvatarConv(convs, team.user_id);
+        if (selfC) selfConvId = selfC.conversation_id;
+      }
+      if (!managerDmId) {
+        const dmC = convs.find((item) => item.type === "manager_dm" && !item.readonly);
+        if (dmC) managerDmId = dmC.conversation_id;
+      }
+      const payload = wakeText(team, batch, todoBriefs, selfConvId, managerDmId);
+      const argv = team.cli.argv.map((item) => item.split("{msg}").join(payload));
       rt.avatarStatus = "running";
       rt.avatarError = "";
       emit("state", {});
@@ -1266,6 +1383,21 @@ async function runWake(teamId) {
         failed = true;
         break;
       }
+      if (todoBriefs.length) {
+        const briefs = {};
+        for (const item of todoBriefs) {
+          if (item && item.todo_id && Number.isInteger(item.rev) && item.rev > 0) {
+            briefs[item.todo_id] = Math.max(briefs[item.todo_id] || 0, item.rev);
+          }
+        }
+        if (Object.keys(briefs).length) {
+          await hubJson(team, {
+            method: "POST",
+            path: `/v1/teams/${encodeURIComponent(teamId)}/avatar/ack`,
+            body: { briefs },
+          });
+        }
+      }
     }
   } catch (err) {
     failed = true;
@@ -1275,7 +1407,7 @@ async function runWake(teamId) {
     reportEdgeStatus(findTeam(teamId), teamId, "error");
   } finally {
     slot.busy = false;
-    if (!failed && slot.items.length) runWake(teamId);
+    if (!failed && (slot.items.length || slot.checkBriefs)) runWake(teamId);
   }
 }
 
@@ -1305,29 +1437,76 @@ function pathSegment(name) {
   return cleaned;
 }
 
-function defaultWorkdir(hubName, ownerName, teamName) {
-  return path.resolve(dataDir, "workspaces", pathSegment(hubName), pathSegment(ownerName), pathSegment(teamName));
+function workdirTaken(candidate, ownerKey, owners = workdirOwners(), platform = process.platform) {
+  const target = realOrResolve(candidate, platform);
+  for (const row of owners) {
+    if (ownerKey && row.key === ownerKey) continue;
+    const used = realOrResolve(row.dir, platform);
+    if (isInsidePath(target, used, platform) || isInsidePath(used, target, platform)) return true;
+  }
+  return false;
+}
+
+function defaultWorkdir(hubName, ownerName, teamName, ownerKey = "", opts = {}) {
+  const root = opts.dataDir || dataDir;
+  const owners = opts.owners || workdirOwners();
+  const platform = opts.platform || process.platform;
+  const baseSeg = pathSegment(teamName);
+  const parent = path.resolve(root, "workspaces", pathSegment(hubName), pathSegment(ownerName));
+  const first = path.join(parent, baseSeg);
+  if (!workdirTaken(first, ownerKey, owners, platform)) return first;
+  for (let n = 2; n < 10000; n += 1) {
+    const next = path.join(parent, `${baseSeg}-${n}`);
+    if (!workdirTaken(next, ownerKey, owners, platform)) return next;
+  }
+  throw HubFailure(500, "internal", "默认工作目录分配失败");
 }
 
 async function ensureManagerDir(admin, teamId, teamName) {
   const mgr = managers[teamId];
   if (!mgr || mgr.dir || !teamName) return;
-  mgr.dir = await prepareWorkdir(defaultWorkdir(admin.hub_name, admin.display_name, teamName), `manager:${teamId}`);
+  mgr.dir = await prepareWorkdir(defaultWorkdir(admin.hub_name, admin.display_name, teamName, `manager:${teamId}`), `manager:${teamId}`);
+}
+
+async function assertManagedPath(workdir, rel) {
+  const parts = rel.split("/").filter(Boolean);
+  const root = await fs.realpath(workdir);
+  let current = root;
+  for (const part of parts) {
+    current = path.join(current, part);
+    try {
+      const st = await fs.lstat(current);
+      if (st.isSymbolicLink()) throw HubFailure(400, "path_forbidden", "路径超出工作目录");
+    } catch (err) {
+      if (err && err.code === "ENOENT") continue;
+      throw err;
+    }
+  }
+  return resolveInside(workdir, path.join(workdir, ...parts));
 }
 
 async function prepareWorkdir(dir, key) {
   const resolved = path.resolve(String(dir));
-  if (isForbiddenDir(resolved)) throw HubFailure(400, "path_forbidden", "不能使用该目录");
+  if (isForbiddenDir(resolved) || isClientInternalDir(resolved)) {
+    throw HubFailure(400, "path_forbidden", "不能使用该目录");
+  }
+  const target = realOrResolve(resolved, process.platform);
   for (const row of workdirOwners()) {
     if (row.key === key) continue;
-    if (samePath(realOrResolve(row.dir, process.platform), realOrResolve(resolved, process.platform), process.platform)) {
+    const used = realOrResolve(row.dir, process.platform);
+    if (isInsidePath(target, used, process.platform) || isInsidePath(used, target, process.platform)) {
       throw HubFailure(400, "invalid_request", "工作目录已被其它 team 使用");
     }
   }
-  await fs.mkdir(path.join(resolved, "system"), { recursive: true });
-  await fs.mkdir(path.join(resolved, "data"), { recursive: true });
-  const personality = path.join(resolved, "system", "personality.md");
-  const memory = path.join(resolved, "system", "memory.md");
+  await fs.mkdir(resolved, { recursive: true });
+  const sysDir = await assertManagedPath(resolved, "system");
+  const tasksPath = await assertManagedPath(resolved, "tasks");
+  const dataPath = await assertManagedPath(resolved, "data");
+  await fs.mkdir(sysDir, { recursive: true });
+  await fs.mkdir(tasksPath, { recursive: true });
+  await fs.mkdir(dataPath, { recursive: true });
+  const personality = await assertManagedPath(resolved, "system/personality.md");
+  const memory = await assertManagedPath(resolved, "system/memory.md");
   try {
     await fs.access(personality);
   } catch {
@@ -1369,10 +1548,16 @@ async function builtinSkillFiles() {
 }
 
 async function installBuiltinSkills(dir) {
+  const resolved = path.resolve(String(dir));
+  if (isForbiddenDir(resolved) || isClientInternalDir(resolved)) {
+    throw HubFailure(400, "path_forbidden", "不能使用该目录");
+  }
+  await fs.mkdir(resolved, { recursive: true });
   const skills = await builtinSkillFiles();
-  const builtin = path.join(dir, "system", "skills", "builtin");
+  const builtin = await assertManagedPath(resolved, "system/skills/builtin");
+  const user = await assertManagedPath(resolved, "system/skills/user");
   await fs.rm(builtin, { recursive: true, force: true });
-  await fs.mkdir(path.join(dir, "system", "skills", "user"), { recursive: true });
+  await fs.mkdir(user, { recursive: true });
   for (const name of Object.keys(skills).sort()) {
     if (!SKILL_NAME.test(name)) continue;
     const folder = path.join(builtin, name);
@@ -1389,7 +1574,17 @@ async function installKnownSkills() {
   for (const team of teams) {
     if (team.avatar && team.avatar.dir) dirs.push(team.avatar.dir);
   }
-  for (const dir of dirs) await installBuiltinSkills(dir);
+  for (const dir of dirs) {
+    try {
+      await installBuiltinSkills(dir);
+    } catch (err) {
+      if (err && ["path_forbidden", "ENOENT", "EACCES", "EPERM", "ENOTDIR"].includes(err.code)) {
+        console.error(`跳过无效工作目录 ${dir}: ${err.message}`);
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 async function putAgentEnabled(cred, teamId, enabled) {
@@ -1415,7 +1610,9 @@ function workdirOf(cred, teamId) {
 
 function splitRoot(agentPath) {
   if (typeof agentPath !== "string" || !agentPath) throw HubFailure(400, "invalid_request", "缺少路径");
-  if (agentPath.split("/").includes("..") || agentPath.includes("\\")) throw HubFailure(400, "path_forbidden", "路径含 ..");
+  if (agentPath.includes("\0") || agentPath.split("/").includes("..") || agentPath.includes("\\")) {
+    throw HubFailure(400, "path_forbidden", "路径含 ..");
+  }
   const normalized = path.posix.normalize(agentPath);
   for (const root of [AGENT_ROOT, PRIVATE_ROOT, PUBLIC_ROOT]) {
     if (normalized === root) return { root, rel: "" };
@@ -1429,18 +1626,26 @@ function joinAgent(root, rel) {
 }
 
 function localAccess(rel) {
-  const full = rel ? `${AGENT_ROOT}/${rel}` : AGENT_ROOT;
+  const full = (rel ? `${AGENT_ROOT}/${rel}` : AGENT_ROOT).toLowerCase();
   const builtin = `${AGENT_ROOT}/system/skills/builtin`;
   if (full === builtin || full.startsWith(`${builtin}/`)) return "r";
   if (full === `${AGENT_ROOT}/system` || full.startsWith(`${AGENT_ROOT}/system/`)) return "rw";
+  if (full === `${AGENT_ROOT}/tasks` || full.startsWith(`${AGENT_ROOT}/tasks/`)) return "rw";
   if (full === `${AGENT_ROOT}/data` || full.startsWith(`${AGENT_ROOT}/data/`)) return "r";
   return "";
+}
+
+function hasReadonlyDescendant(rel) {
+  const lower = (rel ? `${AGENT_ROOT}/${rel}` : AGENT_ROOT).toLowerCase().replace(/\/+$/, "");
+  return `${AGENT_ROOT}/system/skills/builtin`.startsWith(`${lower}/`);
 }
 
 function assertLocal(rel, need) {
   const have = localAccess(rel);
   if (!have) throw HubFailure(400, "path_forbidden", "路径未授权");
-  if (need === "w" && have !== "rw") throw HubFailure(400, "invalid_request", "路径只读");
+  if (need === "w" && (have !== "rw" || hasReadonlyDescendant(rel))) {
+    throw HubFailure(400, "invalid_request", "路径只读");
+  }
 }
 
 function assertZone(cred, loc, need) {
@@ -1466,7 +1671,8 @@ function agentConversations(cred, teamId) {
   return conversationsOf(cred, teamId).filter((item) => {
     const parts = item.participants || [];
     if (cred.kind === "admin") return parts.some((part) => part.kind === "manager");
-    return parts.some((part) => part.kind === "avatar" && part.member_id === cred.user_id);
+    return parts.some((part) => part.kind === "avatar" && part.member_id === cred.user_id)
+      || (item.type === "manager_dm" && parts.some((part) => part.kind === "member" && part.member_id === cred.user_id));
   });
 }
 
@@ -1477,13 +1683,32 @@ function readOnlyDriver() {
   return { write: reject, mkdir: reject, move: reject, remove: reject };
 }
 
+const PROTECTED_LOCAL_ROOTS = new Set([
+  "",
+  "tasks",
+  "data",
+  "system",
+  "system/skills",
+  "system/skills/builtin",
+  "system/skills/user",
+]);
+
+function isProtectedLocalRoot(rel) {
+  return PROTECTED_LOCAL_ROOTS.has(String(rel || "").toLowerCase().replace(/^\/+|\/+$/g, ""));
+}
+
 function localDriver(workdir) {
-  async function locate(rel) {
-    return mappedPath(workdir, joinAgent(AGENT_ROOT, rel));
+  async function locate(rel, need) {
+    assertLocal(rel, need);
+    const local = await mappedPath(workdir, joinAgent(AGENT_ROOT, rel));
+    const root = await fs.realpath(workdir);
+    const resolvedRel = path.relative(root, local).split(path.sep).join("/");
+    assertLocal(resolvedRel, need);
+    return { local, resolvedRel };
   }
   async function ensureAbsent(local) {
     try {
-      await fs.access(local);
+      await fs.lstat(local);
     } catch (err) {
       if (err && err.code === "ENOENT") return;
       throw err;
@@ -1492,13 +1717,12 @@ function localDriver(workdir) {
   }
   return {
     async stat(rel) {
-      assertLocal(rel, "r");
-      const local = await locate(rel);
+      const { local } = await locate(rel, "r");
       try {
         const info = await fs.stat(local);
         return { kind: info.isDirectory() ? "dir" : "file" };
       } catch (err) {
-        if (err && err.code === "ENOENT") return null;
+        if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) return null;
         throw err;
       }
     },
@@ -1506,57 +1730,105 @@ function localDriver(workdir) {
       const info = await this.stat(rel);
       if (!info) throw HubFailure(404, "not_found", "没有这个路径");
       if (info.kind !== "dir") throw HubFailure(400, "invalid_request", "不是目录");
-      const local = await locate(rel);
+      const { local } = await locate(rel, "r");
+      const root = await fs.realpath(workdir);
       const names = await fs.readdir(local, { withFileTypes: true });
       const entries = [];
       for (const entry of names) {
+        let kind = entry.isDirectory() ? "dir" : "file";
         try {
-          await resolveInside(workdir, path.join(local, entry.name));
+          const child = await resolveInside(workdir, path.join(local, entry.name));
+          const childRel = path.relative(root, child).split(path.sep).join("/");
+          if (!localAccess(childRel)) continue;
+          if (entry.isSymbolicLink()) {
+            const targetInfo = await fs.stat(child);
+            kind = targetInfo.isDirectory() ? "dir" : "file";
+          }
         } catch {
           continue;
         }
-        entries.push({ name: entry.name, kind: entry.isDirectory() ? "dir" : "file" });
+        entries.push({ name: entry.name, kind });
       }
       return entries;
     },
     async read(rel) {
-      assertLocal(rel, "r");
-      return fs.readFile(await locate(rel));
+      const { local } = await locate(rel, "r");
+      try {
+        return await fs.readFile(local);
+      } catch (err) {
+        if (err && err.code === "ENOENT") throw HubFailure(404, "not_found", "没有这个文件");
+        if (err && (err.code === "EISDIR" || err.code === "ENOTDIR")) throw HubFailure(400, "invalid_request", "不是文件");
+        throw err;
+      }
     },
     async write(rel, buf, opts) {
-      assertLocal(rel, "w");
-      const local = await locate(rel);
+      const { local, resolvedRel } = await locate(rel, "w");
+      if (isProtectedLocalRoot(rel) || isProtectedLocalRoot(resolvedRel)) {
+        throw HubFailure(400, "invalid_request", "不是文件");
+      }
       if (!opts || !opts.overwrite) await ensureAbsent(local);
-      await fs.mkdir(path.dirname(local), { recursive: true });
-      await fs.writeFile(local, buf);
+      try {
+        await fs.mkdir(path.dirname(local), { recursive: true });
+        await fs.writeFile(local, buf);
+      } catch (err) {
+        if (err && (err.code === "EISDIR" || err.code === "ENOTDIR" || err.code === "EEXIST")) {
+          throw HubFailure(400, "invalid_request", "路径已存在或不是文件");
+        }
+        throw err;
+      }
     },
     async mkdir(rel) {
-      assertLocal(rel, "w");
       if (!rel) throw HubFailure(400, "invalid_request", "路径无效");
-      const local = await locate(rel);
+      const { local } = await locate(rel, "w");
       try {
         await fs.mkdir(local);
       } catch (err) {
         if (err && err.code === "EEXIST") throw HubFailure(400, "invalid_request", "路径已存在");
+        if (err && err.code === "ENOENT") throw HubFailure(404, "not_found", "父目录不存在");
+        if (err && err.code === "ENOTDIR") throw HubFailure(400, "invalid_request", "父路径不是目录");
         throw err;
       }
     },
     async move(src, dst) {
-      assertLocal(src, "w");
-      assertLocal(dst, "w");
-      const from = await locate(src);
-      const to = await locate(dst);
-      await ensureAbsent(to);
-      await fs.mkdir(path.dirname(to), { recursive: true });
-      await fs.rename(from, to);
-    },
-    async remove(rel) {
-      assertLocal(rel, "w");
-      if (!rel) throw HubFailure(400, "invalid_request", "路径无效");
+      if (isProtectedLocalRoot(src) || isProtectedLocalRoot(dst)) {
+        throw HubFailure(400, "invalid_request", "不能移动内置分区根目录");
+      }
+      const from = await locate(src, "w");
+      const to = await locate(dst, "w");
+      if (isProtectedLocalRoot(from.resolvedRel) || isProtectedLocalRoot(to.resolvedRel)) {
+        throw HubFailure(400, "invalid_request", "不能移动内置分区根目录");
+      }
+      if (samePath(from.local, to.local, process.platform) || isInsidePath(to.local, from.local, process.platform)) {
+        throw HubFailure(400, "invalid_request", "路径无效");
+      }
       try {
-        await fs.rm(await locate(rel), { recursive: true });
+        await fs.lstat(from.local);
       } catch (err) {
         if (err && err.code === "ENOENT") throw HubFailure(404, "not_found", "没有这个路径");
+        if (err && err.code === "ENOTDIR") throw HubFailure(400, "invalid_request", "父路径不是目录");
+        throw err;
+      }
+      await ensureAbsent(to.local);
+      try {
+        await fs.mkdir(path.dirname(to.local), { recursive: true });
+        await fs.rename(from.local, to.local);
+      } catch (err) {
+        if (err && (err.code === "ENOTDIR" || err.code === "EISDIR" || err.code === "EINVAL")) {
+          throw HubFailure(400, "invalid_request", "路径无效");
+        }
+        throw err;
+      }
+    },
+    async remove(rel) {
+      if (!rel || isProtectedLocalRoot(rel)) throw HubFailure(400, "invalid_request", "不能删除内置分区根目录");
+      const { local, resolvedRel } = await locate(rel, "w");
+      if (isProtectedLocalRoot(resolvedRel)) throw HubFailure(400, "invalid_request", "不能删除内置分区根目录");
+      try {
+        await fs.lstat(local);
+        await fs.rm(local, { recursive: true });
+      } catch (err) {
+        if (err && err.code === "ENOENT") throw HubFailure(404, "not_found", "没有这个路径");
+        if (err && err.code === "ENOTDIR") throw HubFailure(400, "invalid_request", "父路径不是目录");
         throw err;
       }
     },
@@ -1716,6 +1988,13 @@ async function transferFile(fsys, src, dst) {
 }
 
 async function runFileTool(cred, teamId, tool, args) {
+  const workdir = workdirOf(cred, teamId);
+  const resolvedWorkdir = workdir ? path.resolve(workdir) : "";
+  const localMeta = (loc, shown) => {
+    if (!resolvedWorkdir) return {};
+    if (loc.root === AGENT_ROOT) return { local_workdir: resolvedWorkdir, local_path: toLocal(resolvedWorkdir, shown) };
+    return { local_workdir: resolvedWorkdir };
+  };
   const fsys = openFs(cred, teamId);
   const at = (value) => {
     const loc = splitRoot(value);
@@ -1728,14 +2007,15 @@ async function runFileTool(cred, teamId, tool, args) {
     const lines = text.split("\n");
     const offset = Number.isInteger(args.offset) && args.offset > 0 ? args.offset : 1;
     const limit = Number.isInteger(args.limit) && args.limit > 0 ? args.limit : lines.length;
-    return { path: hit.shown, content: lines.slice(offset - 1, offset - 1 + limit).join("\n") };
+    return { ...localMeta(hit.loc, hit.shown), path: hit.shown, content: lines.slice(offset - 1, offset - 1 + limit).join("\n") };
   }
   if (tool === "Write") {
     if (typeof args.content !== "string") throw HubFailure(400, "invalid_request", "缺少内容");
     const hit = at(args.path);
     assertZone(cred, hit.loc, "w");
     await hit.drv.write(hit.loc.rel, Buffer.from(args.content), { overwrite: true });
-    return { path: hit.shown };
+    if (hit.loc.root === AGENT_ROOT && hit.loc.rel.toLowerCase().startsWith("tasks/")) emit("state", {});
+    return { ...localMeta(hit.loc, hit.shown), path: hit.shown };
   }
   if (tool === "Edit") {
     if (typeof args.old_string !== "string" || typeof args.new_string !== "string") {
@@ -1747,13 +2027,14 @@ async function runFileTool(cred, teamId, tool, args) {
     const parts = text.split(args.old_string);
     if (parts.length !== 2) throw HubFailure(400, "invalid_request", "old_string 必须唯一匹配");
     await hit.drv.write(hit.loc.rel, Buffer.from(parts.join(args.new_string)), { overwrite: true });
-    return { path: hit.shown };
+    if (hit.loc.root === AGENT_ROOT && hit.loc.rel.toLowerCase().startsWith("tasks/")) emit("state", {});
+    return { ...localMeta(hit.loc, hit.shown), path: hit.shown };
   }
   if (tool === "LS") {
     const hit = at(args.path);
     assertZone(cred, hit.loc, "r");
     const entries = await hit.drv.list(hit.loc.rel);
-    return { entries: entries.map((entry) => ({ name: entry.name, type: entry.kind === "dir" ? "dir" : "file" })) };
+    return { ...localMeta(hit.loc, hit.shown), entries: entries.map((entry) => ({ name: entry.name, type: entry.kind === "dir" ? "dir" : "file" })) };
   }
   if (tool === "Mkdir" || tool === "Rm") {
     const hit = at(args.path);
@@ -1761,7 +2042,8 @@ async function runFileTool(cred, teamId, tool, args) {
     if (!hit.loc.rel) throw HubFailure(400, "invalid_request", "路径无效");
     if (tool === "Mkdir") await hit.drv.mkdir(hit.loc.rel);
     else await hit.drv.remove(hit.loc.rel);
-    return { path: hit.shown };
+    if (hit.loc.root === AGENT_ROOT && hit.loc.rel.toLowerCase().startsWith("tasks/")) emit("state", {});
+    return { ...localMeta(hit.loc, hit.shown), path: hit.shown };
   }
   if (tool === "Mv" || tool === "Cp") {
     const src = at(args.src);
@@ -1774,7 +2056,11 @@ async function runFileTool(cred, teamId, tool, args) {
       await transferFile(fsys, src.loc, dst.loc);
       if (tool === "Mv") await src.drv.remove(src.loc.rel);
     }
-    return { path: dst.shown };
+    if ((src.loc.root === AGENT_ROOT && src.loc.rel.toLowerCase().startsWith("tasks/"))
+      || (dst.loc.root === AGENT_ROOT && dst.loc.rel.toLowerCase().startsWith("tasks/"))) {
+      emit("state", {});
+    }
+    return { ...localMeta(dst.loc, dst.shown), path: dst.shown };
   }
   if (tool === "Glob" || tool === "Grep") {
     const hit = at(args.path);
@@ -1784,9 +2070,10 @@ async function runFileTool(cred, teamId, tool, args) {
       const files = [];
       await walkZone(hit.drv, hit.loc.rel, async (rel) => {
         const shown = joinAgent(hit.loc.root, rel);
-        if (globMatch(rel, args.pattern) || globMatch(rel.split("/").pop(), args.pattern)) files.push(shown);
+        const sub = hit.loc.rel && rel.startsWith(`${hit.loc.rel}/`) ? rel.slice(hit.loc.rel.length + 1) : rel;
+        if (globMatch(sub, args.pattern) || globMatch(rel, args.pattern) || globMatch(rel.split("/").pop(), args.pattern)) files.push(shown);
       });
-      return { files };
+      return { ...localMeta(hit.loc, hit.shown), files };
     }
     let re;
     try {
@@ -1799,19 +2086,20 @@ async function runFileTool(cred, teamId, tool, args) {
     await walkZone(hit.drv, hit.loc.rel, async (rel) => {
       const base = rel.split("/").pop();
       if (filter && !filter.test(base)) return;
-      let text;
+      let buf;
       try {
-        text = (await hit.drv.read(rel)).toString("utf8");
+        buf = await hit.drv.read(rel);
       } catch {
         return;
       }
-      if (text.includes("\0")) return;
+      if (!buf || buf.length > 8 * 1024 * 1024 || buf.includes(0)) return;
+      const text = buf.toString("utf8");
       const lines = text.split("\n");
       for (let i = 0; i < lines.length; i += 1) {
         if (re.test(lines[i])) matches.push({ path: joinAgent(hit.loc.root, rel), line: i + 1, text: lines[i] });
       }
     });
-    return { matches };
+    return { ...localMeta(hit.loc, hit.shown), matches };
   }
   throw HubFailure(400, "invalid_request", `未知工具 ${tool}`);
 }
@@ -1910,6 +2198,9 @@ function wakeFromMessage(message, convType, nowMs, off) {
     at: message.created_at || "",
   };
   const atMs = parseLocal(item.at, off);
+  if (Array.isArray(message.files) && message.files.length) {
+    item.files = message.files.map((file) => ({ file_id: file.file_id, name: file.name }));
+  }
   if (Number.isFinite(atMs) && nowMs - atMs > 30000) item.delayed_seconds = Math.floor((nowMs - atMs) / 1000);
   return item;
 }
@@ -1934,11 +2225,18 @@ function ackBodyOf(items, off, currentLast) {
   const latestMs = latest ? parseLocal(latest, off) : NaN;
   const body = { delivered: deliveredOf(items) };
   if (Number.isFinite(latestMs) && latestMs > prevMs) body.last_time_wake_at = latest;
+  const briefs = {};
+  for (const item of items) {
+    if (item && item.type === "todo_brief" && item.todo_id && Number.isInteger(item.rev) && item.rev > 0) {
+      briefs[item.todo_id] = Math.max(briefs[item.todo_id] || 0, item.rev);
+    }
+  }
+  if (Object.keys(briefs).length) body.briefs = briefs;
   return body;
 }
 
 function itemKey(items) {
-  return items.map((item) => [item.type, item.message_id || "", item.kind || "", item.todo_id || "", item.milestone_id || "", item.at || ""].join(":")).sort().join("|");
+  return items.map((item) => [item.type, item.message_id || "", item.kind || "", item.todo_id || "", item.rev || "", item.milestone_id || "", item.at || ""].join(":")).sort().join("|");
 }
 
 function ownManagerDm(admin, teamId) {
@@ -1994,7 +2292,7 @@ function managerWakeText(admin, mgr, teamId, items, off) {
     manager_dir: mgr.dir,
     api: {
       base: `http://127.0.0.1:${listenPort}/agent/manager`,
-      note: `身份固定是 manager。路径分三个根：/crabteam-agent/ 是工作目录（system/ 可写，其中 system/skills/builtin 只读，data/ 只读），/crabteam-private/ 是本 agent 参与会话的文件（只读），/crabteam-public/ 是群空间（可读写）。文件工具用 POST，JSON 请求体都带 team_id。时间用团队时区的 YYYY-MM-DD HH:mm:ss。${languageNote(lang)}`,
+      note: `身份固定是 manager。路径分三个根：/crabteam-agent/ 是工作目录（tasks/ 与 system/ 可写，其中 system/skills/builtin 只读，data/ 只读），/crabteam-private/ 是本 agent 参与会话的文件（只读），/crabteam-public/ 是群空间（可读写）。文件工具用 POST，JSON 请求体都带 team_id。时间用团队时区的 YYYY-MM-DD HH:mm:ss。${languageNote(lang)}`,
     },
     crabteam_wake: items,
   });
@@ -2036,10 +2334,11 @@ async function deliverOnce(teamId) {
   const snap = ensureAdminRuntime(admin.hub_id).snapshots.get(teamId);
   const convType = (id) => ((snap && snap.conversations) || []).find((item) => item.conversation_id === id)?.type || "";
   const messages = (page.messages || []).map((message) => wakeFromMessage(message, convType(message.conversation_id), nowMs, off));
+  const todoBriefs = Array.isArray(page.todo_briefs) ? page.todo_briefs : [];
   const last = Object.prototype.hasOwnProperty.call(page, "last_time_wake_at") ? page.last_time_wake_at : mgr.last_time_wake_at;
   const times = dueTimePoints(slot.project, last, nowMs, off);
   const extras = slot.extra.splice(0, slot.extra.length);
-  const items = [...messages, ...times, ...extras].sort((a, b) => String(a.at || "").localeCompare(String(b.at || "")));
+  const items = [...messages, ...todoBriefs, ...times, ...extras].sort((a, b) => String(a.at || "").localeCompare(String(b.at || "")));
   if (!items.length) {
     slot.status = "idle";
     return;
@@ -2205,10 +2504,11 @@ function viewTeam(team, agent) {
       avatar_enabled: Boolean(member.avatar_enabled),
       avatar_status: member.user_id === team.user_id
         ? (rt.avatarStatus || member.avatar_status || "idle")
-        : (member.avatar_status || "idle"),
+        : "idle",
       online: Boolean(member.online),
       is_admin: Boolean(member.is_admin),
     })),
+    invites: presentInvites(snap && snap.invites),
     former_members: (snap && snap.former_members) || [],
     conversations: presentConversations((snap && snap.conversations) || [], team),
     avatar: {
@@ -2221,7 +2521,7 @@ function viewTeam(team, agent) {
     manager: {
       enabled: Boolean(snap && snap.manager_enabled),
       dir: "",
-      status: rt.managerStatus || (snap && snap.manager_status) || "idle",
+      status: "idle",
       error: "",
     },
     cli_registered: Boolean(team.cli && team.cli.argv && team.cli.argv.length),
@@ -2241,6 +2541,17 @@ function presentMembers(list) {
   }));
 }
 
+function presentInvites(list) {
+  return (list || []).flatMap((item) => {
+    if (!item || !item.invite_id || !item.display_name) return [];
+    return [{
+      invite_id: String(item.invite_id),
+      display_name: String(item.display_name),
+      created_at: String(item.created_at || ""),
+    }];
+  });
+}
+
 function viewAdminTeam(admin, snap) {
   const mgr = managers[snap.team_id];
   return {
@@ -2257,6 +2568,7 @@ function viewAdminTeam(admin, snap) {
     utc_offset: Number.isInteger(snap.utc_offset) ? snap.utc_offset : 0,
     language: snap.language === "zh-CN" ? "zh-CN" : "en",
     members: presentMembers(snap.members),
+    invites: presentInvites(snap.invites),
     former_members: snap.former_members || [],
     conversations: presentConversations(snap.conversations || [], mgr),
     avatar: { enabled: false, dir: "", status: "idle", error: "" },
@@ -2387,20 +2699,33 @@ async function joinTeam(rawUrl) {
   team.access_token = joined.access_token;
   team.refresh_token = joined.refresh_token;
   team.setup_card = !joined.relogin;
-  if (!joined.relogin && !team.avatar.dir) {
+  const rt = ensureRuntime(team.team_id);
+  if (rt.run) rt.run.stop = true;
+  rt.syncEpoch += 1;
+  rt.synced = false;
+  rt.cursor = "";
+  // 一次性邀请码已在 Hub 核销，须先落盘凭证再初始化默认目录与远端开关，避免后续步骤异常导致凭证永久丢失。
+  await save();
+  try {
     const sync = await hubJson(team, { path: "/v1/sync" });
     if (sync.hub && sync.hub.name) team.hub_name = sync.hub.name;
     const row = (sync.teams || []).find((item) => item.team_id === team.team_id);
-    if (row && row.name) {
-      team.avatar.dir = await prepareWorkdir(defaultWorkdir(team.hub_name, row.owner, row.name), `avatar:${team.team_id}`);
+    if (row) rt.snapshot = row;
+    if (!team.avatar.dir && row && row.name) {
+      team.avatar.dir = await prepareWorkdir(
+        defaultWorkdir(team.hub_name, row.owner, row.name, `avatar:${team.team_id}`),
+        `avatar:${team.team_id}`,
+      );
     }
+    if (!joined.relogin && team.mode === "cloud" && team.avatar.dir) {
+      await putAgentEnabled(team, team.team_id, true);
+      noteAvatarEnabled(team, true);
+    }
+  } finally {
+    await save();
+    startLoop(team);
+    emit("state", {});
   }
-  const rt = ensureRuntime(team.team_id);
-  rt.synced = false;
-  rt.cursor = "";
-  await save();
-  startLoop(team);
-  emit("state", {});
   return { team_id: team.team_id, hub_id: team.hub_id, user: joined.user };
 }
 
@@ -2446,13 +2771,17 @@ async function bindHub(rawUrl) {
   const rt = ensureAdminRuntime(admin.hub_id);
   rt.snapshots = new Map((sync.teams || []).map((row) => [row.team_id, row]));
   rt.needCatchup = true;
-  for (const row of sync.teams || []) {
-    if (!managers[row.team_id]) managers[row.team_id] = normalizeManager(row.team_id, { hub_id: admin.hub_id });
-    await ensureManagerDir(admin, row.team_id, row.name);
-  }
   await save();
-  startAdminLoop(admin);
-  emit("state", {});
+  try {
+    for (const row of sync.teams || []) {
+      if (!managers[row.team_id]) managers[row.team_id] = normalizeManager(row.team_id, { hub_id: admin.hub_id });
+      await ensureManagerDir(admin, row.team_id, row.name);
+    }
+  } finally {
+    await save();
+    startAdminLoop(admin);
+    emit("state", {});
+  }
   return { hub_id: admin.hub_id };
 }
 
@@ -2473,49 +2802,63 @@ async function createTeam(hubId, name, utcOffset, language) {
   rt.syncEpoch += 1;
   rt.snapshots.set(created.team_id, created);
   if (!managers[created.team_id]) managers[created.team_id] = normalizeManager(created.team_id, { hub_id: admin.hub_id });
-  await ensureManagerDir(admin, created.team_id, created.name);
-  if (!managers[created.team_id]) managers[created.team_id] = normalizeManager(created.team_id, { hub_id: admin.hub_id });
   const dm = (created.conversations || []).find((item) => item.type === "manager_dm" && !item.readonly);
   if (dm) addCard(managers[created.team_id], dm.conversation_id, "agent_setup", {});
   await save();
-  emit("state", {});
-  if (dm) emit("message", { team_id: created.team_id, conversation_id: dm.conversation_id });
+  try {
+    await ensureManagerDir(admin, created.team_id, created.name);
+    if (!managers[created.team_id]) managers[created.team_id] = normalizeManager(created.team_id, { hub_id: admin.hub_id });
+    if (admin.mode === "cloud" && managers[created.team_id].dir) {
+      await putAgentEnabled(admin, created.team_id, true);
+      noteManagerEnabled(created.team_id, true);
+      managers[created.team_id].setup_sent = true;
+    }
+  } finally {
+    await save();
+    emit("state", {});
+    if (dm) emit("message", { team_id: created.team_id, conversation_id: dm.conversation_id });
+  }
   return { team_id: created.team_id };
 }
 
 async function setManager(teamId, enabled, dir) {
   const mgr = mustManager(teamId);
   const admin = mustAdmin(teamId);
-  if (dir !== undefined) {
-    const next = String(dir || "").trim();
-    if (next) mgr.dir = await prepareWorkdir(next, `manager:${teamId}`);
-    else mgr.dir = "";
+  if (enabled && admin.mode !== "cloud" && (!mgr.cli || !mgr.cli.argv.length)) {
+    throw HubFailure(400, "cli_required", "先让 agent 注册 CLI");
   }
-  if (enabled) {
-    if (admin.mode !== "cloud" && (!mgr.cli || !mgr.cli.argv.length)) {
-      throw HubFailure(400, "cli_required", "先让 agent 注册 CLI");
+  const prevDir = mgr.dir;
+  try {
+    if (dir !== undefined) {
+      const next = String(dir || "").trim();
+      mgr.dir = next ? await prepareWorkdir(next, `manager:${teamId}`) : "";
     }
-    if (!mgr.dir) throw HubFailure(400, "invalid_request", "需要工作目录");
-    await prepareWorkdir(mgr.dir, `manager:${teamId}`);
-    await putAgentEnabled(admin, teamId, true);
-    noteManagerEnabled(teamId, true);
-    const first = !mgr.setup_sent;
-    if (first) mgr.setup_sent = true;
-    await save();
-    if (admin.mode !== "cloud") {
-      try {
-        await loadProject(admin, teamId);
-      } catch {
-        /* 连接恢复后补投 */
+    if (enabled) {
+      if (!mgr.dir) throw HubFailure(400, "invalid_request", "需要工作目录");
+      await prepareWorkdir(mgr.dir, `manager:${teamId}`);
+      await putAgentEnabled(admin, teamId, true);
+      noteManagerEnabled(teamId, true);
+      const first = !mgr.setup_sent;
+      if (first) mgr.setup_sent = true;
+      await save();
+      if (admin.mode !== "cloud") {
+        try {
+          await loadProject(admin, teamId);
+        } catch {
+          /* 连接恢复后补投 */
+        }
+        if (first) enqueueExtra(teamId, "setup");
+        else kick(teamId);
       }
-      if (first) enqueueExtra(teamId, "setup");
-      else kick(teamId);
+    } else {
+      await putAgentEnabled(admin, teamId, false);
+      noteManagerEnabled(teamId, false);
+      await save();
+      armTimers();
     }
-  } else {
-    await putAgentEnabled(admin, teamId, false);
-    noteManagerEnabled(teamId, false);
-    await save();
-    armTimers();
+  } catch (err) {
+    mgr.dir = prevDir;
+    throw err;
   }
   emit("state", {});
   return { enabled: managerEnabled(teamId), dir: mgr.dir };
@@ -2684,7 +3027,7 @@ async function runManagerAction(admin, tool, args) {
     if (!teamId) throw HubFailure(400, "invalid_request", "缺少 team_id");
     if (typeof args.todo_id !== "string" || !args.todo_id) throw HubFailure(400, "invalid_request", "缺少 todo_id");
     const patch = {};
-    for (const key of ["check_at", "due_at", "assignee", "status", "note"]) {
+    for (const key of ["title", "requirements", "check_at", "due_at", "assignee", "status", "note"]) {
       if (args[key] !== undefined) patch[key] = args[key];
     }
     return hubJson(admin, {
@@ -2718,6 +3061,25 @@ async function runManagerAction(admin, tool, args) {
   throw HubFailure(400, "invalid_request", `未知工具 ${tool}`);
 }
 
+async function sendAvatarMessage(team, conversationId, text, filePaths) {
+  assertConv(team.team_id, conversationId);
+  const fileIds = [];
+  for (const filePath of filePaths || []) {
+    if (typeof filePath !== "string" || !filePath) throw HubFailure(400, "invalid_request", "文件路径无效");
+    const loaded = await readAgentBytes(team, team.team_id, filePath);
+    if (loaded.buf.length > FILE_LIMIT) throw HubFailure(413, "invalid_request", "单个文件不能超过 100MB");
+    const saved = await hubJson(team, {
+      method: "POST",
+      path: `/v1/conversations/${encodeURIComponent(conversationId)}/files?name=${encodeURIComponent(loaded.name)}&as=avatar`,
+      buffer: loaded.buf,
+      timeoutMs: 120000,
+    });
+    if (!saved.file_id) throw HubFailure(502, "invalid_response", "上传失败");
+    fileIds.push(saved.file_id);
+  }
+  return sendAs(team, conversationId, typeof text === "string" ? text.trim() : "", [], fileIds, "avatar");
+}
+
 async function runAvatarAction(team, tool, args) {
   if (FILE_TOOLS.has(tool)) return runFileTool(team, team.team_id, tool, args);
   if (tool === "get_project") {
@@ -2730,9 +3092,35 @@ async function runAvatarAction(team, tool, args) {
     return hubMessages(team, args.conversation_id, since, limit, "avatar");
   }
   if (tool === "reply_message") {
-    if (typeof args.text !== "string" || !args.text.trim()) throw HubFailure(400, "invalid_request", "缺少回复");
     assertConv(team.team_id, args.conversation_id);
-    return sendAs(team, args.conversation_id, args.text.trim(), [], [], "avatar");
+    const text = typeof args.text === "string" ? args.text.trim() : "";
+    if (!text) throw HubFailure(400, "invalid_request", "缺少回复");
+    return sendAs(team, args.conversation_id, text, [], [], "avatar");
+  }
+  if (tool === "submit_deliverable") {
+    const files = Array.isArray(args.files) ? args.files : [];
+    if (!files.length) throw HubFailure(400, "invalid_request", "缺少交付文件");
+    for (const filePath of files) {
+      if (typeof filePath !== "string" || !filePath) throw HubFailure(400, "invalid_request", "文件路径无效");
+      if (splitRoot(filePath).root === PUBLIC_ROOT) {
+        throw HubFailure(400, "path_forbidden", "不能将群空间文件作为个人交付物提交");
+      }
+    }
+    const text = typeof args.text === "string" ? args.text.trim() : "";
+    const conv = await hubJson(team, {
+      method: "POST",
+      path: `/v1/teams/${encodeURIComponent(team.team_id)}/conversations`,
+      body: { type: "manager_avatar", peer: team.user_id },
+    });
+    const rt = ensureRuntime(team.team_id);
+    if (rt.snapshot) {
+      const list = rt.snapshot.conversations || [];
+      if (!list.some((item) => item.conversation_id === conv.conversation_id)) {
+        rt.snapshot.conversations = list.concat(conv);
+        if (rt.seqs[conv.conversation_id] === undefined) rt.seqs[conv.conversation_id] = conv.last_seq || 0;
+      }
+    }
+    return sendAvatarMessage(team, conv.conversation_id, text, files);
   }
   throw HubFailure(400, "invalid_request", `未知工具 ${tool}`);
 }
@@ -2830,27 +3218,36 @@ async function testAvatar(team) {
 
 async function setAvatar(team, enabled, dir) {
   const rt = ensureRuntime(team.team_id);
-  if (dir !== undefined && dir !== null) {
-    const next = String(dir).trim();
-    if (next) team.avatar.dir = await prepareWorkdir(next, `avatar:${team.team_id}`);
-    else team.avatar.dir = "";
+  if (enabled && team.mode !== "cloud" && (!team.cli || !team.cli.argv.length)) {
+    throw HubFailure(400, "cli_required", "先让 agent 注册 CLI");
   }
-  if (enabled) {
-    if (team.mode !== "cloud" && (!team.cli || !team.cli.argv.length)) {
-      throw HubFailure(400, "cli_required", "先让 agent 注册 CLI");
+  const prevDir = team.avatar.dir;
+  try {
+    if (dir !== undefined && dir !== null) {
+      const next = String(dir).trim();
+      team.avatar.dir = next ? await prepareWorkdir(next, `avatar:${team.team_id}`) : "";
     }
-    if (!team.avatar.dir) throw HubFailure(400, "invalid_request", "需要工作目录");
-    await prepareWorkdir(team.avatar.dir, `avatar:${team.team_id}`);
-    await putAgentEnabled(team, team.team_id, true);
-    noteAvatarEnabled(team, true);
-    rt.avatarStatus = "idle";
-    rt.avatarError = "";
-  } else {
-    await putAgentEnabled(team, team.team_id, false);
-    noteAvatarEnabled(team, false);
-    rt.avatarStatus = "idle";
-    const slot = wakes.get(team.team_id);
-    if (slot) slot.items = [];
+    if (enabled) {
+      if (!team.avatar.dir) throw HubFailure(400, "invalid_request", "需要工作目录");
+      await prepareWorkdir(team.avatar.dir, `avatar:${team.team_id}`);
+      await putAgentEnabled(team, team.team_id, true);
+      noteAvatarEnabled(team, true);
+      rt.avatarStatus = "idle";
+      rt.avatarError = "";
+      if (team.mode !== "cloud") kickAvatarBriefs(team);
+    } else {
+      await putAgentEnabled(team, team.team_id, false);
+      noteAvatarEnabled(team, false);
+      rt.avatarStatus = "idle";
+      const slot = wakes.get(team.team_id);
+      if (slot) {
+        slot.items = [];
+        slot.checkBriefs = false;
+      }
+    }
+  } catch (err) {
+    team.avatar.dir = prevDir;
+    throw err;
   }
   await save();
   emit("state", {});
@@ -2985,10 +3382,11 @@ function readBody(req, limit) {
       reject(err);
     };
     req.on("data", (chunk) => {
+      if (settled) return;
       size += chunk.length;
       if (size > limit) {
         fail(HubFailure(413, "invalid_request", "请求体过大"));
-        req.destroy();
+        req.resume();
         return;
       }
       chunks.push(chunk);
@@ -3005,6 +3403,10 @@ function readBody(req, limit) {
 async function readJson(req) {
   const buf = await readBody(req, 1_000_000);
   if (!buf.length) return {};
+  const type = String(req.headers["content-type"] || "");
+  if (!/^\s*application\/json(?:\s*;|$)/i.test(type)) {
+    throw HubFailure(415, "invalid_request", "请求体需要 application/json");
+  }
   try {
     return JSON.parse(buf.toString("utf8"));
   } catch {
@@ -3012,14 +3414,26 @@ async function readJson(req) {
   }
 }
 
-function sendJson(res, status, body) {
+function sendJson(res, status, body, close = false) {
   const raw = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(raw),
     "cache-control": "no-store",
+    ...(close ? { connection: "close" } : {}),
   });
   res.end(raw);
+  return true;
+}
+
+function drainIncomplete(req) {
+  if (req.complete) return false;
+  req.resume();
+  const timer = setTimeout(() => req.destroy(), 2000);
+  timer.unref();
+  const clear = () => clearTimeout(timer);
+  req.once("end", clear);
+  req.once("close", clear);
   return true;
 }
 
@@ -3081,11 +3495,13 @@ function pipeUpstream(upstream, res) {
   }
   const stream = Readable.fromWeb(upstream.body);
   stream.on("error", () => res.destroy());
+  res.on("close", () => stream.destroy());
   stream.pipe(res);
 }
 
-async function proxyFile(team, fileId, res) {
-  pipeUpstream(await hubRaw(team, { path: `/v1/staging/${encodeURIComponent(fileId)}` }), res);
+async function proxyFile(team, teamId, fileId, res) {
+  const query = teamId ? `?team_id=${encodeURIComponent(teamId)}` : "";
+  pipeUpstream(await hubRaw(team, { path: `/v1/staging/${encodeURIComponent(fileId)}${query}` }), res);
 }
 
 async function proxyDrive(cred, teamId, drivePath, res) {
@@ -3130,9 +3546,84 @@ async function listDirs(raw) {
   return { path: current, dirs: names };
 }
 
+async function attachLocalBriefs(cred, teamId, project) {
+  const workdir = workdirOf(cred, teamId);
+  if (!workdir || !project || !project.progress || !Array.isArray(project.progress.todos)) return project;
+  const selfId = cred && cred.user_id ? cred.user_id : "";
+  if (!selfId) return project;
+  const lang = languageOf(teamId);
+  const localBriefs = {};
+  for (const todo of project.progress.todos) {
+    if (!todo || !todo.id || todo.assignee !== selfId) continue;
+    if (String(todo.id).includes("/") || String(todo.id).includes("\\") || todo.id === "." || todo.id === "..") continue;
+    try {
+      const folder = await resolveInside(workdir, path.join(workdir, "tasks", String(todo.id)));
+      const names = await fs.readdir(folder);
+      let maxVer = 0;
+      let pickedPath = "";
+      for (const name of names) {
+        const match = /^TASK-v(\d+)\.md$/.exec(name);
+        if (!match) continue;
+        const ver = Number(match[1]);
+        if (ver <= maxVer) continue;
+        try {
+          const candidate = await resolveInside(workdir, path.join(folder, name));
+          const st = await fs.stat(candidate);
+          if (!st.isFile()) continue;
+          maxVer = ver;
+          pickedPath = path.join(path.resolve(workdir), "tasks", String(todo.id), name);
+        } catch {
+          continue;
+        }
+      }
+      if (maxVer > 0 && pickedPath) {
+        const prompt = lang === "zh-CN"
+          ? `请阅读任务书 ${pickedPath} 并严格按其中的要求与产物目录规范执行任务。`
+          : `Please read the task brief at ${pickedPath} and execute the task following its requirements and artifact directory conventions.`;
+        localBriefs[todo.id] = { version: maxVer, local_path: pickedPath, prompt };
+      }
+    } catch {
+      continue;
+    }
+  }
+  return { ...project, local_briefs: localBriefs };
+}
+
+function isLoopbackHost(raw) {
+  if (typeof raw !== "string" || !raw) return false;
+  const match = /^(127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(raw.trim());
+  if (!match) return false;
+  return !match[2] || Number(match[2]) === listenPort;
+}
+
+function assertLocalRequest(req, pathName) {
+  if (!isLoopbackHost(req.headers.host)) {
+    throw HubFailure(403, "forbidden", "非法 Host");
+  }
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    let parsed;
+    try {
+      parsed = new URL(String(origin));
+    } catch {
+      throw HubFailure(403, "forbidden", "非法 Origin");
+    }
+    if (parsed.protocol !== "http:" || !isLoopbackHost(parsed.host) || String(parsed.port || "80") !== String(listenPort)) {
+      throw HubFailure(403, "forbidden", "非法 Origin");
+    }
+  }
+  const site = req.headers["sec-fetch-site"];
+  if (site !== undefined && !(req.method === "GET" && pathName === "/")) {
+    if (site !== "same-origin" && site !== "none") {
+      throw HubFailure(403, "forbidden", "跨站请求被拒绝");
+    }
+  }
+}
+
 async function handle(req, res) {
   const url = new URL(req.url || "/", "http://127.0.0.1");
   const pathName = url.pathname;
+  assertLocalRequest(req, pathName);
   if (req.method === "GET" && pathName === "/") return serveWebui(res);
   if (req.method === "GET" && pathName === "/ui/stream") return serveSse(req, res);
   if (req.method === "GET" && pathName === "/ui/state") return sendJson(res, 200, viewState());
@@ -3161,6 +3652,13 @@ async function handle(req, res) {
     assertEdge(body.team_id);
     const team = mustTeam(body.team_id);
     return sendJson(res, 200, await runAvatarAction(team, "reply_message", body));
+  }
+  if (req.method === "POST" && pathName === "/agent/submit_deliverable") {
+    const body = asObject(await readJson(req));
+    if (typeof body.team_id !== "string" || !body.team_id) throw HubFailure(400, "invalid_request", "缺少 team_id");
+    assertEdge(body.team_id);
+    const team = mustTeam(body.team_id);
+    return sendJson(res, 200, await runAvatarAction(team, "submit_deliverable", body));
   }
   const agentProject = /^\/agent\/teams\/([^/]+)\/project$/.exec(pathName);
   if (agentProject && req.method === "GET") {
@@ -3191,7 +3689,23 @@ async function handle(req, res) {
   if (project && req.method === "GET") {
     const teamId = decodePart(project[1]);
     const cred = mustSession(teamId);
-    return sendJson(res, 200, await hubJson(cred, { path: `/v1/teams/${encodeURIComponent(teamId)}/project` }));
+    const body = await hubJson(cred, { path: `/v1/teams/${encodeURIComponent(teamId)}/project` });
+    return sendJson(res, 200, await attachLocalBriefs(cred, teamId, body));
+  }
+  const uiTodoBrief = /^\/ui\/teams\/([^/]+)\/todos\/([^/]+)\/brief$/.exec(pathName);
+  if (uiTodoBrief && req.method === "POST") {
+    const teamId = decodePart(uiTodoBrief[1]);
+    const todoId = decodePart(uiTodoBrief[2]);
+    const cred = mustSession(teamId);
+    const saved = await hubJson(cred, {
+      method: "POST",
+      path: `/v1/teams/${encodeURIComponent(teamId)}/progress/todos/${encodeURIComponent(todoId)}/brief`,
+    });
+    if (cred.mode !== "cloud") {
+      if (cred.kind === "admin") kick(teamId);
+      else kickAvatarBriefs(cred);
+    }
+    return sendJson(res, 200, saved);
   }
   const planVersion = /^\/ui\/teams\/([^/]+)\/plan\/v\/([^/]+)$/.exec(pathName);
   if (planVersion && req.method === "GET") {
@@ -3308,7 +3822,7 @@ async function handle(req, res) {
   const file = /^\/ui\/files\/([^/]+)$/.exec(pathName);
   if (file && req.method === "GET") {
     const teamId = url.searchParams.get("team_id") || "";
-    return proxyFile(mustSession(teamId), decodePart(file[1]), res);
+    return proxyFile(mustSession(teamId), teamId, decodePart(file[1]), res);
   }
   if (await handleAdmin(req, res, pathName)) return;
   throw HubFailure(404, "not_found", "未找到");
@@ -3324,11 +3838,40 @@ async function handleAdmin(req, res, pathName) {
     const teamId = decodePart(invites[1]);
     const admin = mustAdmin(teamId);
     if (typeof body.display_name !== "string" || !body.display_name.trim()) throw HubFailure(400, "invalid_request", "缺少显示名");
-    return sendJson(res, 200, await hubJson(admin, {
+    const saved = await hubJson(admin, {
       method: "POST",
       path: `/v1/teams/${encodeURIComponent(teamId)}/invites`,
       body: { display_name: body.display_name.trim() },
-    }));
+    });
+    const snap = ensureAdminRuntime(admin.hub_id).snapshots.get(teamId);
+    if (snap && saved && saved.invite_id) {
+      const list = snap.invites || [];
+      if (!list.some((item) => item.invite_id === saved.invite_id)) {
+        snap.invites = list.concat({
+          invite_id: saved.invite_id,
+          display_name: saved.display_name || body.display_name.trim(),
+          created_at: saved.created_at || "",
+        });
+      }
+    }
+    emit("state", {});
+    return sendJson(res, 200, saved);
+  }
+  const inviteItem = /^\/ui\/teams\/([^/]+)\/invites\/([^/]+)$/.exec(pathName);
+  if (inviteItem && req.method === "DELETE") {
+    const teamId = decodePart(inviteItem[1]);
+    const inviteId = decodePart(inviteItem[2]);
+    const admin = mustAdmin(teamId);
+    const out = await hubJson(admin, {
+      method: "DELETE",
+      path: `/v1/teams/${encodeURIComponent(teamId)}/invites/${encodeURIComponent(inviteId)}`,
+    });
+    const snap = ensureAdminRuntime(admin.hub_id).snapshots.get(teamId);
+    if (snap && Array.isArray(snap.invites)) {
+      snap.invites = snap.invites.filter((item) => item.invite_id !== inviteId);
+    }
+    emit("state", {});
+    return sendJson(res, 200, out);
   }
   const loginLink = /^\/ui\/teams\/([^/]+)\/members\/([^/]+)\/login-link$/.exec(pathName);
   if (loginLink && req.method === "POST") {
@@ -3434,11 +3977,16 @@ async function shutdown(server) {
   for (const slot of managerSlots.values()) slot.stopped = true;
   for (const child of children) child.kill("SIGTERM");
   for (const res of streams) res.end();
-  await Promise.all(teams.concat(admins).map((cred) => hubJson(cred, {
-    method: "POST",
-    path: "/v1/offline",
-    timeoutMs: 2000,
-  }).catch(() => undefined)));
+  await Promise.allSettled([
+    ...dropping.values(),
+    ...droppingAdmins.values(),
+    ...teams.concat(admins).map((cred) => hubJson(cred, {
+      method: "POST",
+      path: "/v1/offline",
+      timeoutMs: 2000,
+    })),
+  ]);
+  await saving;
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2500).unref();
 }
@@ -3453,9 +4001,10 @@ async function main() {
   for (const admin of admins) startAdminLoop(admin);
   const server = http.createServer((req, res) => {
     handle(req, res).catch((err) => {
+      const closing = drainIncomplete(req);
       if (res.headersSent) return;
       if (!err.status || err.status >= 500) console.error(err);
-      sendJson(res, err.status || 500, { code: err.code || "internal", message: err.message || "内部错误" });
+      sendJson(res, err.status || 500, { code: err.code || "internal", message: err.message || "内部错误" }, closing);
     });
   });
   await new Promise((resolve, reject) => {
@@ -3483,6 +4032,11 @@ async function main() {
 
 module.exports = {
   isForbiddenDir,
+  isClientInternalDir,
+  defaultWorkdir,
+  prepareWorkdir,
+  installBuiltinSkills,
+  assertLocal,
   toLocal,
   toAgent,
   resolveInside,

@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { Errors } from "../shared/errors.js";
+import { textUnits } from "../shared/text-units.js";
 import {
+  BriefsFileSchema,
   DraftSchema,
   PatchTodoRequestSchema,
   PlanBodySchema,
@@ -10,6 +12,7 @@ import {
   TEAM_ACCEPTING,
   TEAM_ACTIVE,
   TEAM_DISCUSSING,
+  type BriefsFile,
   type Conversation,
   type DraftFile,
   type PlanBody,
@@ -18,9 +21,14 @@ import {
   type ProgressFile,
   type TeamFile,
   type Todo,
+  type TodoBriefReason,
 } from "../shared/schemas/index.js";
 import type { Store } from "../store/index.js";
 import type { Actor } from "../team/index.js";
+
+const MAX_REQUIREMENTS_UNITS = 400;
+const DELIVERABLE_DESC_LIMIT_MSG = "计划书交付物 description 过长（上限约 200 中文字 / 400 英文字符）；请仅保留管理员已确认的具体要求与验收口径，删去未约定的脑补细则后重试 (Deliverable description exceeds the 200-CJK / 400-char limit; keep only admin-confirmed requirements and acceptance criteria).";
+const REQUIREMENTS_LIMIT_MSG = "TODO requirements 过长（上限约 200 中文字 / 400 英文字符）；请严守零脑补原则，删去擅自拆解的执行步骤与未约定的细则，仅保留管理员已确认的硬约束与关联 /crabteam-public/ 文件路径后重试 (TODO requirements exceeds the 200-CJK / 400-char limit; keep only admin-confirmed hard constraints and /crabteam-public/ file paths, removing invented steps or unapproved details).";
 
 export interface ProjectView {
   team_id: string;
@@ -30,6 +38,19 @@ export interface ProjectView {
   manager_dms: { member_id: string; conversation_id: string }[];
   plan: PlanFile | null;
   progress: ProgressFile | null;
+}
+
+export interface PendingBrief {
+  type: "todo_brief";
+  todo_id: string;
+  rev: number;
+  reason: TodoBriefReason;
+  milestone_id: string;
+  title: string;
+  requirements: string;
+  status: "open" | "rejected";
+  due_at: number;
+  at: number;
 }
 
 function canonTodo(todo: Todo): string {
@@ -85,6 +106,11 @@ export function assertPlanRules(body: PlanBody, memberIds: Set<string>): void {
   if (new Set(deliverables.map((item) => item.id)).size !== deliverables.length) {
     throw Errors.invalidRequest("交付物 id 重复");
   }
+  for (const item of deliverables) {
+    if (textUnits(item.description) > MAX_REQUIREMENTS_UNITS) {
+      throw Errors.invalidRequest(DELIVERABLE_DESC_LIMIT_MSG);
+    }
+  }
   const known = new Set(deliverables.map((item) => item.id));
   const covered = new Set<string>();
   for (const item of milestones) {
@@ -122,6 +148,7 @@ function assertProgress(plan: PlanFile, current: ProgressFile | null, input: {
     const found = incoming.get(old.id);
     if (!found || canonTodo(found) !== canonTodo(old)) throw Errors.invalidRequest("已有 TODO 被修改");
   }
+  const oldIds = new Set((current?.todos ?? []).map((item) => item.id));
   const milestones = new Map(plan.milestones.map((item) => [item.id, item]));
   for (const todo of input.todos) {
     const milestone = milestones.get(todo.milestone_id);
@@ -129,8 +156,11 @@ function assertProgress(plan: PlanFile, current: ProgressFile | null, input: {
     if (todo.due_at > milestone.deadline) {
       throw Errors.invalidRequest("TODO 截止时间晚于 milestone DDL");
     }
-    if (todo.status !== "done" && todo.status !== "cancelled" && !memberIds.has(todo.assignee)) {
+    if (!oldIds.has(todo.id) && todo.status !== "done" && todo.status !== "cancelled" && !memberIds.has(todo.assignee)) {
       throw Errors.invalidRequest("TODO 负责人不是当前成员");
+    }
+    if (!oldIds.has(todo.id) && textUnits(todo.requirements) > MAX_REQUIREMENTS_UNITS) {
+      throw Errors.invalidRequest(REQUIREMENTS_LIMIT_MSG);
     }
   }
   const occupied = new Set((current?.todos ?? []).map((item) => item.milestone_id));
@@ -197,6 +227,22 @@ export function createProject(store: Store, deps: {
     if (!versions.length) return null;
     const version = Math.max(...versions);
     return store.readJson(`teams/${teamId}/progress/v${version}.json`, ProgressSchema);
+  }
+
+  async function readBriefs(teamId: string): Promise<BriefsFile> {
+    const rel = `teams/${teamId}/briefs.json`;
+    if (!(await store.exists(rel))) return { todos: {} };
+    const loaded = await store.readJson(rel, BriefsFileSchema);
+    return {
+      todos: Object.fromEntries(Object.entries(loaded.todos).map(([id, state]) => [
+        id,
+        { ...state, delivered: { ...state.delivered } },
+      ])),
+    };
+  }
+
+  async function writeBriefs(teamId: string, briefs: BriefsFile): Promise<void> {
+    await store.writeJson(`teams/${teamId}/briefs.json`, BriefsFileSchema.parse(briefs));
   }
 
   async function readDraft(teamId: string, draftId: string): Promise<DraftFile | null> {
@@ -353,6 +399,22 @@ export function createProject(store: Store, deps: {
           todos: body.todos,
         });
         await store.writeJson(`teams/${teamId}/progress/v${next.version}.json`, next);
+        const oldIds = new Set((current?.todos ?? []).map((item) => item.id));
+        const briefs = await readBriefs(teamId);
+        let briefsChanged = false;
+        const stamp = now();
+        for (const todo of next.todos) {
+          if (oldIds.has(todo.id)) continue;
+          briefs.todos[todo.id] = {
+            rev: 1,
+            assignee: todo.assignee,
+            reason: "assigned",
+            updated_at: stamp,
+            delivered: {},
+          };
+          briefsChanged = true;
+        }
+        if (briefsChanged) await writeBriefs(teamId, briefs);
         const group = (await deps.listConversations(teamId)).find((item) => item.type === "group");
         if (!group) throw Errors.notFound();
         await deps.appendSystem(group.conversation_id, `推进表已更新至 v${next.version}`);
@@ -373,6 +435,8 @@ export function createProject(store: Store, deps: {
         const prev = current.todos[index];
         const nextTodo: Todo = {
           ...prev,
+          ...(body.title !== undefined ? { title: body.title } : {}),
+          ...(body.requirements !== undefined ? { requirements: body.requirements } : {}),
           ...(body.check_at ? { check_at: body.check_at } : {}),
           ...(body.due_at ? { due_at: body.due_at } : {}),
           ...(body.assignee ? { assignee: body.assignee } : {}),
@@ -384,6 +448,9 @@ export function createProject(store: Store, deps: {
             note: body.note ?? "",
           }],
         };
+        if (body.requirements !== undefined && textUnits(body.requirements) > MAX_REQUIREMENTS_UNITS) {
+          throw Errors.invalidRequest(REQUIREMENTS_LIMIT_MSG);
+        }
         const milestone = plan.milestones.find((item) => item.id === nextTodo.milestone_id);
         if (!milestone) throw Errors.invalidRequest("TODO 的 milestone 不存在");
         if (nextTodo.due_at > milestone.deadline) {
@@ -397,6 +464,27 @@ export function createProject(store: Store, deps: {
           todos: current.todos.map((item, itemIndex) => (itemIndex === index ? nextTodo : item)),
         });
         await store.writeJson(`teams/${teamId}/progress/v${current.version}.json`, next);
+        if (nextTodo.status === "open" || nextTodo.status === "rejected") {
+          const reassigned = body.assignee !== undefined && body.assignee !== prev.assignee;
+          const specChanged = (body.title !== undefined && body.title !== prev.title)
+            || (body.requirements !== undefined && body.requirements !== prev.requirements)
+            || (body.due_at !== undefined && body.due_at !== prev.due_at);
+          const rejected = body.status === "rejected" && (prev.status !== "rejected" || Boolean(body.note?.trim()));
+          const reopened = body.status === "open" && prev.status !== "open" && prev.status !== "rejected";
+          if (reassigned || specChanged || rejected || reopened) {
+            const briefs = await readBriefs(teamId);
+            const oldState = briefs.todos[todoId];
+            const reason: TodoBriefReason = rejected ? "rejected" : (reassigned || (reopened && oldState?.assignee !== nextTodo.assignee)) ? "assigned" : "updated";
+            briefs.todos[todoId] = {
+              rev: (oldState?.rev ?? 0) + 1,
+              assignee: nextTodo.assignee,
+              reason,
+              updated_at: now(),
+              delivered: oldState ? { ...oldState.delivered } : {},
+            };
+            await writeBriefs(teamId, briefs);
+          }
+        }
         deps.publish(memberIds(team), { type: "project.changed", team_id: teamId });
         return nextTodo;
       });
@@ -456,6 +544,86 @@ export function createProject(store: Store, deps: {
         const ids = team.find((item) => item.team.team_id === teamId)?.team.members.map((item) => item.user_id) ?? [];
         deps.publish(ids.length ? ids : [userId], { type: "project.changed", team_id: teamId });
         return true;
+      });
+    },
+
+    async pendingBriefs(teamId: string, userId: string): Promise<PendingBrief[]> {
+      if (!userId) return [];
+      const [progress, briefs] = await Promise.all([latestProgress(teamId), readBriefs(teamId)]);
+      if (!progress) return [];
+      const out: PendingBrief[] = [];
+      for (const todo of progress.todos) {
+        if (todo.assignee !== userId) continue;
+        if (todo.status !== "open" && todo.status !== "rejected") continue;
+        const state = briefs.todos[todo.id];
+        if (!state || (state.delivered[userId] ?? 0) >= state.rev) continue;
+        out.push({
+          type: "todo_brief",
+          todo_id: todo.id,
+          rev: state.rev,
+          reason: state.reason,
+          milestone_id: todo.milestone_id,
+          title: todo.title,
+          requirements: todo.requirements,
+          status: todo.status,
+          due_at: todo.due_at,
+          at: state.updated_at,
+        });
+      }
+      return out;
+    },
+
+    async ackBriefs(teamId: string, userId: string, acked: Record<string, number>): Promise<void> {
+      const entries = Object.entries(acked).filter(([, rev]) => Number.isInteger(rev) && rev > 0);
+      if (!userId || !entries.length) return;
+      await store.withLock(`project:${teamId}`, async () => {
+        const briefs = await readBriefs(teamId);
+        let changed = false;
+        for (const [todoId, rev] of entries) {
+          const state = briefs.todos[todoId];
+          if (!state) continue;
+          const nextDelivered = Math.min(rev, state.rev);
+          if (nextDelivered <= (state.delivered[userId] ?? 0)) continue;
+          state.delivered[userId] = nextDelivered;
+          changed = true;
+        }
+        if (changed) await writeBriefs(teamId, briefs);
+      });
+    },
+
+    async requestBrief(actor: Actor, teamId: string, todoId: string): Promise<{ todo_id: string; rev: number }> {
+      const row = (await deps.listFor(actor)).find((item) => item.team.team_id === teamId);
+      if (!row) throw Errors.notFound();
+      return store.withLock(`project:${teamId}`, async () => {
+        const team = await deps.getTeam(teamId);
+        const current = await latestProgress(teamId);
+        if (!team || !current) throw Errors.notFound();
+        const todo = current.todos.find((item) => item.id === todoId);
+        if (!todo) throw Errors.notFound();
+        const isOwner = actor.is_admin && team.owner_id === actor.user_id;
+        if (todo.assignee !== actor.user_id && !isOwner) throw Errors.forbidden();
+        if (todo.status !== "open" && todo.status !== "rejected") {
+          throw Errors.invalidRequest("当前 TODO 状态无需生成任务书");
+        }
+        if (todo.assignee === team.owner_id) {
+          if (!team.manager_enabled) throw Errors.invalidRequest("manager 未开启");
+        } else {
+          const assignee = team.members.find((item) => item.user_id === todo.assignee);
+          if (!assignee?.avatar_enabled) throw Errors.invalidRequest("avatar 未开启");
+        }
+        const briefs = await readBriefs(teamId);
+        const prev = briefs.todos[todoId];
+        const rev = (prev?.rev ?? 0) + 1;
+        briefs.todos[todoId] = {
+          rev,
+          assignee: todo.assignee,
+          reason: "manual",
+          updated_at: now(),
+          delivered: prev ? { ...prev.delivered } : {},
+        };
+        await writeBriefs(teamId, briefs);
+        deps.publish(memberIds(team), { type: "project.changed", team_id: teamId });
+        return { todo_id: todoId, rev };
       });
     },
   };

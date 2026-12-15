@@ -164,7 +164,6 @@ export function createScheduler(opts: {
         drainFollowUp: () => drainFollowUpFor(id, kind, slot, controller),
       });
       fails.delete(id);
-      if (!controller.signal.aborted) emit(slot.agent, "idle");
     } catch (err) {
       if (controller.signal.aborted) {
         fails.delete(id);
@@ -210,6 +209,9 @@ export function createScheduler(opts: {
         }
       }
       pump();
+      if (!failed && !controller.signal.aborted && !running.has(id) && !queueOf(kind).some((s) => s.agent.agent_id === id)) {
+        emit(slot.agent, "idle");
+      }
     }
   }
 
@@ -357,6 +359,8 @@ export function createScheduler(opts: {
     setEnabled(agent: AgentRow, enabled: boolean): void {
       const patched = patchEnabled(agent.agent_id, enabled) ?? { ...agent, enabled };
       if (!enabled) {
+        const active = running.get(patched.agent_id);
+        if (active) active.controller.abort();
         emit(patched, "idle");
         return;
       }

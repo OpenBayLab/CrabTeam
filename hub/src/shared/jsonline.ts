@@ -81,6 +81,7 @@ export function requestJsonLine(sockPath: string, command: Record<string, unknow
     };
     socket.setEncoding("utf8");
     socket.on("error", () => fail(new Error("对端未运行")));
+    socket.on("close", () => fail(new Error("对端未运行")));
     socket.on("connect", () => socket.write(`${JSON.stringify(command)}\n`));
     socket.on("data", (chunk: string) => {
       buf += chunk;
@@ -121,6 +122,9 @@ export function connectKeepalive(sockPath: string, hello: Record<string, unknown
     socket.setEncoding("utf8");
     socket.on("error", (err) => {
       if (!ready) fail(err instanceof Error ? err : new Error("连接失败"));
+    });
+    socket.on("close", () => {
+      if (!ready) fail(new Error("连接已关闭"));
     });
     socket.on("connect", () => socket.write(`${JSON.stringify(hello)}\n`));
     socket.on("data", (chunk: string) => {

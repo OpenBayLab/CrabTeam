@@ -9,7 +9,7 @@ import type { ProjectModule } from "../project/index.js";
 import { Errors } from "../shared/errors.js";
 import { requestJsonLine } from "../shared/jsonline.js";
 import type { ChatMessage, Conversation } from "../shared/schemas/index.js";
-import { selfAvatarConversation, type Actor } from "../team/index.js";
+import { memberManagerDm, selfAvatarConversation, type Actor } from "../team/index.js";
 import { isSandboxTool, type Sandbox } from "../sandbox/index.js";
 import type { Store } from "../store/index.js";
 import type { TeamModule } from "../team/index.js";
@@ -51,9 +51,21 @@ function hasDotDot(raw: string): boolean {
 }
 
 function matchesPrefix(agentPath: string, prefix: string): boolean {
-  if (agentPath === prefix) return true;
-  if (prefix.endsWith("/")) return agentPath.startsWith(prefix) || `${agentPath}/` === prefix;
-  return agentPath.startsWith(`${prefix}/`);
+  const pathLower = agentPath.toLowerCase();
+  const prefixLower = prefix.toLowerCase();
+  if (pathLower === prefixLower) return true;
+  if (prefixLower.endsWith("/")) return pathLower.startsWith(prefixLower) || `${pathLower}/` === prefixLower;
+  return pathLower.startsWith(`${prefixLower}/`);
+}
+
+function hasReadonlyDescendant(paths: Record<string, string>, agentPath: string): boolean {
+  const base = agentPath.toLowerCase().replace(/\/+$/, "");
+  for (const [prefix, access] of Object.entries(paths)) {
+    if (allows(access, "w")) continue;
+    const child = prefix.toLowerCase().replace(/\/+$/, "");
+    if (child.startsWith(`${base}/`)) return true;
+  }
+  return false;
 }
 
 function pathAccess(paths: Record<string, string>, agentPath: string): string | null {
@@ -76,7 +88,7 @@ function allows(have: string, need: "r" | "w"): boolean {
 
 function checkPath(paths: Record<string, string>, raw: unknown, need: "r" | "w"): GateResult {
   if (typeof raw !== "string" || !raw) return { ok: false, error: "缺少路径" };
-  if (hasDotDot(raw) || raw.includes("\\")) return { ok: false, error: "路径含 .." };
+  if (raw.includes("\0") || hasDotDot(raw) || raw.includes("\\")) return { ok: false, error: "路径含 .." };
   const normalized = path.posix.normalize(raw);
   if (!ROOTS.some((root) => normalized === root || normalized.startsWith(`${root}/`))) {
     return { ok: false, error: "路径超出允许范围" };
@@ -84,6 +96,7 @@ function checkPath(paths: Record<string, string>, raw: unknown, need: "r" | "w")
   const access = pathAccess(paths, normalized);
   if (!access) return { ok: false, error: "路径未授权" };
   if (!allows(access, need)) return { ok: false, error: need === "w" ? "路径只读" : "路径未授权" };
+  if (need === "w" && hasReadonlyDescendant(paths, normalized)) return { ok: false, error: "路径只读" };
   return { ok: true };
 }
 
@@ -131,9 +144,25 @@ export function gate(
   const allowed = perms.callers[caller];
   if (!allowed) return { ok: false, error: `未知 caller: ${caller}` };
   if (!allowed.includes(tool)) return { ok: false, error: `工具未放行: ${caller}.${tool}` };
+  const paths = perms.paths[caller] ?? {};
+  if (tool === "submit_deliverable" && Array.isArray(args.files)) {
+    for (const item of args.files) {
+      const checked = checkPath(paths, item, "r");
+      if (!checked.ok) return checked;
+      const norm = path.posix.normalize(String(item));
+      if (norm === "/crabteam-public" || norm.startsWith("/crabteam-public/")) {
+        return { ok: false, error: "不能将群空间文件作为个人交付物提交" };
+      }
+    }
+  }
+  if (tool === "send_message" && Array.isArray(args.files)) {
+    for (const item of args.files) {
+      const checked = checkPath(paths, item, "r");
+      if (!checked.ok) return checked;
+    }
+  }
   const rule = perms.tools[tool];
   if (!rule) return { ok: true };
-  const paths = perms.paths[caller] ?? {};
   for (const [key, need] of Object.entries(rule)) {
     const checked = checkPath(paths, args[key], need);
     if (!checked.ok) return checked;
@@ -268,15 +297,17 @@ export function createAgentLink(store: Store, deps: {
       const teamId = String(command.team_id ?? "");
       const team = await deps.team.getTeam(teamId);
       if (!team) throw new Error("没有这个 team");
-      const [messages, delivery, conversations] = await Promise.all([
+      const [messages, delivery, conversations, todoBriefs] = await Promise.all([
         deps.message.pending(teamId),
         deps.message.delivery(teamId),
         deps.team.listConversations(teamId),
+        deps.project.pendingBriefs(teamId, team.owner_id),
       ]);
       const types = new Map(conversations.map((item) => [item.conversation_id, item.type]));
       const at = now();
       return {
         items: messages.map((item) => wakeItemOf(item, types.get(item.conversation_id) ?? "", at)),
+        todo_briefs: todoBriefs,
         last_time_wake_at: delivery.last_time_wake_at,
       };
     }
@@ -294,6 +325,42 @@ export function createAgentLink(store: Store, deps: {
         delivered: next,
         last_time_wake_at: typeof last === "number" || last === null ? last : undefined,
       });
+      const rawBriefs = asRecord(command.briefs);
+      const briefs: Record<string, number> = {};
+      for (const [key, value] of Object.entries(rawBriefs)) {
+        if (typeof value === "number" && Number.isInteger(value) && value > 0) briefs[key] = value;
+      }
+      if (Object.keys(briefs).length) await deps.project.ackBriefs(teamId, team.owner_id, briefs);
+      return { ok: true };
+    }
+    if (cmd === "avatar.pending") {
+      const teamId = String(command.team_id ?? "");
+      const ownerId = String(command.owner_id ?? "");
+      const team = await deps.team.getTeam(teamId);
+      if (!team) throw new Error("没有这个 team");
+      const member = team.members.find((item) => item.user_id === ownerId && !item.is_admin);
+      if (!member) return { todo_briefs: [], self_conversation_id: "", manager_dm_id: "" };
+      const [todoBriefs, conversations] = await Promise.all([
+        deps.project.pendingBriefs(teamId, ownerId),
+        deps.team.listConversations(teamId),
+      ]);
+      return {
+        todo_briefs: todoBriefs,
+        self_conversation_id: selfAvatarConversation(conversations, ownerId)?.conversation_id ?? "",
+        manager_dm_id: memberManagerDm(conversations, ownerId)?.conversation_id ?? "",
+      };
+    }
+    if (cmd === "avatar.ack") {
+      const teamId = String(command.team_id ?? "");
+      const ownerId = String(command.owner_id ?? "");
+      const team = await deps.team.getTeam(teamId);
+      if (!team) throw new Error("没有这个 team");
+      const rawBriefs = asRecord(command.briefs);
+      const briefs: Record<string, number> = {};
+      for (const [key, value] of Object.entries(rawBriefs)) {
+        if (typeof value === "number" && Number.isInteger(value) && value > 0) briefs[key] = value;
+      }
+      if (Object.keys(briefs).length) await deps.project.ackBriefs(teamId, ownerId, briefs);
       return { ok: true };
     }
     if (cmd === "agent.status") {
@@ -322,10 +389,24 @@ export function createAgentLink(store: Store, deps: {
       const team = await deps.team.getTeam(teamId);
       if (!team) return { ok: false, error: "没有这个 team" };
       const ownerId = String(command.owner_id ?? "");
-      if (!team.members.some((item) => item.user_id === ownerId)) return { ok: false, error: "owner 不属于该 team" };
+      const member = team.members.find((item) => item.user_id === ownerId);
+      if (!member) return { ok: false, error: "owner 不属于该 team" };
       const tool = String(command.tool ?? "");
       const caller = String(command.caller ?? "");
-      const args = asRecord(command.args);
+      if (caller === "manager") {
+        if (team.owner_id !== ownerId) return { ok: false, error: "不是该 team 管理员" };
+        if (!team.manager_enabled) return { ok: false, error: "manager 未启用" };
+      } else if (caller === "avatar" && !member.avatar_enabled) {
+        return { ok: false, error: "avatar 未启用" };
+      }
+      const rawArgs = asRecord(command.args);
+      if (typeof rawArgs.team_id === "string" && rawArgs.team_id && rawArgs.team_id !== teamId) {
+        return { ok: false, error: "team_id 不匹配" };
+      }
+      if (typeof rawArgs.conversation_id === "string" && rawArgs.conversation_id && !rawArgs.conversation_id.startsWith(`${teamId}.`)) {
+        return { ok: false, error: "会话不属于该 team" };
+      }
+      const args = { ...rawArgs, team_id: teamId };
       const checked = gate(await permissions(), caller, tool, args);
       if (!checked.ok) return checked;
       if (isSandboxTool(tool)) {

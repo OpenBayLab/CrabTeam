@@ -32,7 +32,12 @@ export async function loadAllMessages(teamId: string, conversationId: string): P
     all.push(...list);
     const positive = list.filter((item) => item.seq > 0);
     const next = positive.reduce((max, item) => Math.max(max, item.seq), since);
-    if (positive.length < 200 || next <= since) return all;
+    if (positive.length < 200 || next <= since) {
+      if (since > 0 && all.some((item) => item.seq <= 0)) {
+        all.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || a.seq - b.seq);
+      }
+      return all;
+    }
     since = next;
   }
 }
@@ -56,11 +61,20 @@ export function createTeam(hubId: string, name: string, utcOffset: number, langu
   return api("/ui/teams", { method: "POST", body: JSON.stringify({ hub_id: hubId, name, utc_offset: utcOffset, language }) });
 }
 
-export function inviteMember(teamId: string, displayName: string): Promise<{ url: string }> {
+export function inviteMember(teamId: string, displayName: string): Promise<{
+  invite_id: string;
+  display_name: string;
+  created_at?: string;
+  url: string;
+}> {
   return api(`/ui/teams/${encodeURIComponent(teamId)}/invites`, {
     method: "POST",
     body: JSON.stringify({ display_name: displayName }),
   });
+}
+
+export function removeInvite(teamId: string, inviteId: string): Promise<unknown> {
+  return api(`/ui/teams/${encodeURIComponent(teamId)}/invites/${encodeURIComponent(inviteId)}`, { method: "DELETE" });
 }
 
 export function loginLink(teamId: string, userId: string): Promise<{ url: string }> {
@@ -158,6 +172,12 @@ export function answerCard(teamId: string, conversationId: string, cardId: strin
 
 export function getProject(teamId: string): Promise<ProjectView> {
   return api(`/ui/teams/${encodeURIComponent(teamId)}/project`);
+}
+
+export function requestTodoBrief(teamId: string, todoId: string): Promise<{ ok: boolean; todo_id: string; rev: number }> {
+  return api(`/ui/teams/${encodeURIComponent(teamId)}/todos/${encodeURIComponent(todoId)}/brief`, {
+    method: "POST",
+  });
 }
 
 export function getPlan(teamId: string, version: number): Promise<PlanDoc> {

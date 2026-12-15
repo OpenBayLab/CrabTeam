@@ -7,6 +7,7 @@ const PRIVATE = "/crabteam-private/";
 const PUBLIC = "/crabteam-public/";
 
 const BASH_WRAP = [
+  "set -m",
   'sec="$1"',
   'bash -c "$2" &',
   "pid=$!",
@@ -14,8 +15,8 @@ const BASH_WRAP = [
   "i=0",
   'while kill -0 "$pid" 2>/dev/null; do',
   '  if [ "$i" -ge "$ticks" ]; then',
-  '    kill -KILL "$pid" 2>/dev/null',
-  '    wait "$pid" 2>/dev/null',
+  '    kill -KILL -- -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true',
+  '    wait "$pid" 2>/dev/null || true',
   "    exit 137",
   "  fi",
   "  i=$((i + 1))",
@@ -35,6 +36,7 @@ const SETUP = [
 ].join("\n");
 
 const START = [
+  "set -m",
   'id="$1"',
   'dir=".crab/jobs/$id"',
   'bash "$dir/cmd" > "$dir/out" 2>&1 &',
@@ -84,13 +86,53 @@ const STOP = [
   'while [ ! -f "$dir/pid" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done',
   'if [ -f "$dir/pid" ]; then',
   "  pid=$(tr -d '[:space:]' < \"$dir/pid\")",
-  '  kill -TERM "$pid" 2>/dev/null || true',
-  '  pkill -TERM -P "$pid" 2>/dev/null || true',
+  '  kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true',
   "  sleep 0.2",
-  '  kill -KILL "$pid" 2>/dev/null || true',
-  '  pkill -KILL -P "$pid" 2>/dev/null || true',
+  '  kill -KILL -- -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true',
   "fi",
   'if [ ! -f "$dir/exit" ]; then printf "143\\n" > "$dir/exit"; fi',
+].join("\n");
+
+const IMPORT_WRITE = [
+  "root=$(pwd -P) || exit 4",
+  'cur="$root"',
+  'dir=$(dirname -- "$1")',
+  'if [ "$dir" != "." ]; then',
+  '  OLD_IFS="$IFS"',
+  '  IFS="/"',
+  "  set -f",
+  "  for part in $dir; do",
+  '    [ -z "$part" ] && continue',
+  '    next="$cur/$part"',
+  '    if [ -L "$next" ] && [ ! -e "$next" ]; then echo "路径超出沙箱工作目录" >&2; exit 4; fi',
+  '    if [ -e "$next" ]; then',
+  '      if [ ! -d "$next" ]; then echo "父路径不是目录" >&2; exit 4; fi',
+  '      cur=$(cd -P -- "$next" 2>/dev/null && pwd -P) || { echo "路径超出沙箱工作目录" >&2; exit 4; }',
+  '      case "$cur/" in "$root/"*) ;; *) echo "路径超出沙箱工作目录" >&2; exit 4 ;; esac',
+  "    else",
+  '      mkdir -- "$next" || exit 4',
+  '      cur="$next"',
+  "    fi",
+  "  done",
+  "  set +f",
+  '  IFS="$OLD_IFS"',
+  "fi",
+  'target="$cur/$(basename -- "$1")"',
+  'if [ -d "$target" ]; then echo "目标不能是目录" >&2; exit 4; fi',
+  'if [ -L "$target" ]; then',
+  '  if [ ! -e "$target" ]; then echo "路径超出沙箱工作目录" >&2; exit 4; fi',
+  '  real=$(realpath "$target" 2>/dev/null) || { echo "路径超出沙箱工作目录" >&2; exit 4; }',
+  '  case "$real" in "$root"/*) target="$real" ;; *) echo "路径超出沙箱工作目录" >&2; exit 4 ;; esac',
+  "fi",
+  'cat > "$target"',
+].join("\n");
+
+const EXPORT_READ = [
+  "root=$(pwd -P) || exit 4",
+  'if [ ! -e "$1" ] || [ ! -f "$1" ]; then echo "没有这个文件" >&2; exit 3; fi',
+  'real=$(realpath "$1" 2>/dev/null) || { echo "路径超出沙箱工作目录" >&2; exit 4; }',
+  'case "$real" in "$root"/*) ;; *) echo "路径超出沙箱工作目录" >&2; exit 4 ;; esac',
+  'cat -- "$real"',
 ].join("\n");
 
 export interface ToolHost {
@@ -234,7 +276,7 @@ async function runImport(host: ToolHost, args: Record<string, unknown>): Promise
   const body = await host.readFile(from);
   if (body.length > host.maxBytes) fail("文件过大");
   const res = await host.exec(
-    ["bash", "-c", 'mkdir -p "$(dirname "$1")" && cat > "$1"', "_", rel],
+    ["bash", "-c", IMPORT_WRITE, "_", rel],
     { stdin: body, timeoutMs: 120_000, maxOut: 1024, maxErr: 4096 },
   );
   if (res.code !== 0) fail(res.stderr.trim() || "写入沙箱失败");
@@ -245,7 +287,7 @@ async function runExport(host: ToolHost, args: Record<string, unknown>): Promise
   const rel = sandboxRel(args.from);
   const to = agentFile(args.to, ["public"]);
   const res = await host.exec(
-    ["bash", "-c", 'if [ ! -f "$1" ]; then echo "没有这个文件" >&2; exit 3; fi; cat "$1"', "_", rel],
+    ["bash", "-c", EXPORT_READ, "_", rel],
     { timeoutMs: 120_000, maxOut: host.maxBytes + 1, maxErr: 4096 },
   );
   if (res.truncated || res.stdout.length > host.maxBytes) fail("文件过大");

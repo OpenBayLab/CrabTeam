@@ -97,7 +97,7 @@ async function main(): Promise<void> {
     async run(agent, items, runCtx) {
       await loop.run(agent, sortWakes(items), runCtx);
       await wakes.remove(items.map((item) => item.wake_id));
-      void arm();
+      void recomputeBriefsForAgent(agent).then(() => arm()).catch(() => { void arm(); });
     },
     onStatus(agent, status, error) {
       lastStatus.set(agent.agent_id, { status, error });
@@ -122,22 +122,85 @@ async function main(): Promise<void> {
     }
   }
 
+  function briefSigOf(raw: unknown): string {
+    if (!Array.isArray(raw)) return "";
+    const parts: string[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const row = item as { todo_id?: unknown; rev?: unknown };
+      if (typeof row.todo_id === "string" && row.todo_id && typeof row.rev === "number" && row.rev > 0) {
+        parts.push(`${row.todo_id}:${row.rev}`);
+      }
+    }
+    return parts.sort().join(",");
+  }
+
+  async function recomputeBriefsForAgent(agent: AgentRow): Promise<void> {
+    if (!agent.enabled) return;
+    if (agent.type === "manager") {
+      const pending = await link.callHub({ cmd: "manager.pending", team_id: agent.team_id });
+      const sig = briefSigOf(pending.todo_briefs);
+      if (!sig) return;
+      const wake = await wakes.add({
+        agent_id: agent.agent_id,
+        owner_id: agent.owner_id,
+        agent_type: "manager",
+        due_at: Date.now(),
+        source: "todo_brief",
+        ref: { sig },
+      });
+      scheduler.enqueue(agent, [wake]);
+      return;
+    }
+    const pending = await link.callHub({
+      cmd: "avatar.pending",
+      team_id: agent.team_id,
+      owner_id: agent.owner_id,
+    });
+    const sig = briefSigOf(pending.todo_briefs);
+    if (!sig) return;
+    const convId = typeof pending.self_conversation_id === "string" ? pending.self_conversation_id : "";
+    const wake = await wakes.add({
+      agent_id: agent.agent_id,
+      owner_id: agent.owner_id,
+      agent_type: "avatar",
+      due_at: Date.now(),
+      source: "todo_brief",
+      ref: { sig, ...(convId ? { conversation_id: convId } : {}) },
+    });
+    scheduler.enqueue(agent, [wake]);
+  }
+
+  async function recomputeBriefs(teamId: string, onlyOwnerId?: string): Promise<void> {
+    for (const agent of await registry.list()) {
+      if (agent.team_id !== teamId || !agent.enabled) continue;
+      if (onlyOwnerId && agent.owner_id !== onlyOwnerId) continue;
+      try {
+        await recomputeBriefsForAgent(agent);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
   async function recompute(teamId: string): Promise<void> {
     const manager = (await registry.list()).find((item) => item.team_id === teamId && item.type === "manager");
-    if (!manager) return;
-    const project = await link.callHub({ cmd: "project.get", team_id: teamId });
-    const pending = await link.callHub({ cmd: "manager.pending", team_id: teamId });
-    const rawCursor = pending.last_time_wake_at;
-    const cursor = typeof rawCursor === "number" ? rawCursor : null;
-    const current = await wakes.replaceTime({
-      agent_id: manager.agent_id,
-      owner_id: manager.owner_id,
-      agent_type: manager.type,
-    }, timePointsFromProject(project, cursor));
-    scheduler.retain(manager.agent_id, "time", new Set(current.map((item) => item.wake_id)));
-    const nowMs = Date.now();
-    const due = current.filter((item) => item.due_at <= nowMs);
-    if (due.length) scheduler.enqueue(manager, due);
+    if (manager) {
+      const project = await link.callHub({ cmd: "project.get", team_id: teamId });
+      const pending = await link.callHub({ cmd: "manager.pending", team_id: teamId });
+      const rawCursor = pending.last_time_wake_at;
+      const cursor = typeof rawCursor === "number" ? rawCursor : null;
+      const current = await wakes.replaceTime({
+        agent_id: manager.agent_id,
+        owner_id: manager.owner_id,
+        agent_type: manager.type,
+      }, timePointsFromProject(project, cursor));
+      scheduler.retain(manager.agent_id, "time", new Set(current.map((item) => item.wake_id)));
+      const nowMs = Date.now();
+      const due = current.filter((item) => item.due_at <= nowMs);
+      if (due.length) scheduler.enqueue(manager, due);
+    }
+    await recomputeBriefs(teamId);
   }
 
   async function arm(): Promise<void> {
@@ -266,15 +329,27 @@ async function main(): Promise<void> {
       return { ok: true };
     }
     if (command.cmd === "owner_online") {
-      scheduler.setOnline(String(command.owner_id ?? ""), command.online !== false);
+      const ownerId = String(command.owner_id ?? "");
+      const isOnline = command.online !== false;
+      scheduler.setOnline(ownerId, isOnline);
+      if (isOnline) {
+        for (const agent of await registry.list()) {
+          if (agent.owner_id === ownerId && agent.enabled) {
+            await recomputeBriefsForAgent(agent).catch(() => undefined);
+          }
+        }
+        void arm();
+      }
       return { ok: true };
     }
     if (command.cmd === "set_enabled") {
       const type = asType(command.type);
       const enabled = command.enabled !== false;
+      const teamId = String(command.team_id ?? "");
+      const ownerId = String(command.owner_id ?? "");
       const agent = await registry.setEnabled(
-        String(command.team_id ?? ""),
-        String(command.owner_id ?? ""),
+        teamId,
+        ownerId,
         type,
         enabled,
       );
@@ -283,6 +358,7 @@ async function main(): Promise<void> {
         scheduler.dropQueued(agent.agent_id);
       }
       scheduler.setEnabled(agent, enabled);
+      if (enabled) await recomputeBriefsForAgent(agent).catch(() => undefined);
       void arm();
       return { ok: true, agent_id: agent.agent_id };
     }
@@ -297,7 +373,10 @@ async function main(): Promise<void> {
 
   await enqueueDue(Date.now());
   for (const agent of await registry.list()) {
-    if (agent.type !== "manager") continue;
+    if (agent.type === "avatar") {
+      if (agent.enabled) await recomputeBriefsForAgent(agent).catch(() => undefined);
+      continue;
+    }
     try {
       const pending = await link.callHub({ cmd: "manager.pending", team_id: agent.team_id });
       const items = Array.isArray(pending.items) ? pending.items : [];

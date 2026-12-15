@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { Errors } from "../shared/errors.js";
+import { textUnits } from "../shared/text-units.js";
 import { ManagerFileSchema, MessageSchema, type AnswerPayload, type ChatMessage, type Conversation, type FileRef, type ManagerFile, type PlanConfirmPayload, type QuestionCardPayload } from "../shared/schemas/index.js";
 import type { Store } from "../store/index.js";
-import { canSpeak, type Actor } from "../team/index.js";
+import { avatarCanRead, canSpeak, type Actor } from "../team/index.js";
 
 export interface MessageEvent {
   type: "message.new" | "card.answered";
@@ -114,6 +115,8 @@ export function wakeItemOf(message: ChatMessage, convType: string, nowMs: number
 const EMPTY_MANAGER: ManagerFile = { delivered: {}, last_time_wake_at: null };
 
 const OFFLINE_HINT = "manager 当前离线，上线后处理";
+
+const MAX_HUMAN_MSG_UNITS = 800;
 
 export function createMessage(store: Store, deps: {
   now?: () => number;
@@ -288,6 +291,9 @@ export function createMessage(store: Store, deps: {
       }
       const mentions = input.mentions ?? [];
       if (!mentionsAllowed(conv, mentions)) throw Errors.invalidRequest("提及对象不在会话中");
+      if ((input.as === "manager" || input.as === "avatar") && conv.type !== "manager_avatar" && textUnits(input.text) > MAX_HUMAN_MSG_UNITS) {
+        throw Errors.invalidRequest("发给人类会话的消息过长（上限约 400 中文字 / 800 英文字符，日常请控制在 1-3 句内）；请只保留核心结论与下一步指引，将详细内容写入任务书、计划书或 /crabteam-public/ 文档后重发 (Message to human conversation exceeds the 400-CJK / 800-char limit; condense to 1-3 short sentences and move details into files/plan/todos).");
+      }
       const ownerId = input.as === "avatar" ? null : avatarOwner(conv);
       let ownerName = "";
       if (input.as === "avatar") {
@@ -329,7 +335,9 @@ export function createMessage(store: Store, deps: {
         if (files.length && deps.unclaimFiles) await deps.unclaimFiles(conv, fileIds, base.message_id);
         throw err;
       }
-      if ((!input.as || input.as === "member") && files.length && mentions.includes("manager") && deps.submitFiles) {
+      const humanSubmit = (!input.as || input.as === "member") && files.length > 0 && mentions.includes("manager");
+      const avatarSubmit = input.as === "avatar" && conv.type === "manager_avatar" && files.length > 0;
+      if ((humanSubmit || avatarSubmit) && deps.submitFiles) {
         await deps.submitFiles(conv.team_id, actor.user_id, files.map((item) => item.file_id));
       }
       if ((!input.as || input.as === "member") && mentions.includes("manager") && deps.adminOf) {
@@ -399,7 +407,7 @@ export function createMessage(store: Store, deps: {
       } else if (as === "avatar") {
         const mine = await avatarState(conv.team_id, actor.user_id);
         if (!mine?.enabled) throw Errors.forbidden();
-        if (!conv.participants.some((item) => item.kind === "avatar" && item.member_id === actor.user_id)) throw Errors.forbidden();
+        if (!avatarCanRead(conv, actor.user_id)) throw Errors.forbidden();
       } else {
         const readable = conv.participants.some((item) => item.kind === "member" && item.member_id === actor.user_id)
           || conv.readonly_viewers.includes(actor.user_id);

@@ -41,6 +41,11 @@ export function DriveTab({
   report.current = onError;
   const place = useRef({ team: team.team_id, path: "" });
   const joined = path.join("/");
+
+  useEffect(() => {
+    setPath([]);
+  }, [team.team_id]);
+
   useEffect(() => {
     let stop = false;
     const moved = place.current.team !== team.team_id || place.current.path !== joined;
@@ -55,10 +60,12 @@ export function DriveTab({
     });
     return () => { stop = true; };
   }, [team.team_id, joined, revision]);
+
   function enter(next: string[]) {
     setEntries(null);
     setPath(next);
   }
+
   if (entries && !entries.length && !path.length) {
     return (
       <div className="tab-pad">
@@ -66,13 +73,15 @@ export function DriveTab({
       </div>
     );
   }
+
   const trail = [{ path: "", name: t("drive.rootName") }].concat(path.map((name, index) => ({
     path: path.slice(0, index + 1).join("/"),
     name,
   })));
+
   return (
     <div className="tab-pad" aria-busy={entries == null || undefined}>
-      <Crumbs items={trail} onPick={(next) => enter(next.split("/").filter(Boolean))} />
+      {path.length ? <Crumbs items={trail} onPick={(next) => enter(next.split("/").filter(Boolean))} /> : null}
       {entries == null ? <Wait on /> : entries.length ? (
         <ul className="rows">
           {entries.map((entry) => entry.kind === "dir" ? (
@@ -86,7 +95,7 @@ export function DriveTab({
             <li className="drive-row" key={entry.path}>
               <i className={`ph ph-${icon(entry)}`} aria-hidden="true" />
               <span className="rt"><b>{entry.name}</b><small>{meta(team, entry, t)}</small></span>
-              <DownloadButton className="act line" label={entry.name} onError={onError} onDownload={() => downloadUrl(driveFileUrl(team.team_id, entry.path), entry.name)} />
+              <DownloadButton className="act ghost" label={entry.name} onError={onError} onDownload={() => downloadUrl(driveFileUrl(team.team_id, entry.path), entry.name)} />
             </li>
           ))}
         </ul>

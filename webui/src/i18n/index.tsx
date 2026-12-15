@@ -31,11 +31,23 @@ const SERVER_ERRORS_EN: Record<string, string> = {
   "只能使用邀请 URL": "Only a member invite URL can be used here",
   "你名下已有这个 team": "You already have a team with this name",
   "成员名称已存在": "A member with this name already exists",
+  "该成员处于未加入状态，请先在列表中移除后再重新生成": "This member is pending join. Remove them from the list first to regenerate the invite link.",
+  "未找到": "Not found",
   "时区无效": "Invalid timezone",
   "语言无效": "Invalid language",
   "缺少名称": "Name is required",
   "缺少内容": "Message content is required",
   "单个文件不能超过 100MB": "Each file must be 100MB or smaller",
+  "邀请码已使用": "This invite link has already been used",
+  "登录链接已使用": "This login link has already been used",
+  "当前 TODO 状态无需生成任务书": "No task brief is needed for this TODO's current status",
+  "计划书草稿已过期": "This plan draft is outdated",
+  "卡片已作答": "This question card has already been answered",
+  "请求体过大": "Request payload is too large",
+  "文件过大": "File is too large",
+  "不能删除内置分区根目录": "Built-in partition root directories cannot be deleted",
+  "不能移动内置分区根目录": "Built-in partition root directories cannot be moved",
+  "不能移动到自身或子目录": "Cannot move a directory into itself or its subdirectory",
 };
 
 function readInitialLocale(): Locale {
@@ -115,7 +127,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       {children}
       {toast ? (
         <div key={toast.id} id="toast" className="toast" role="status" aria-live="polite">
-          <i className="ph ph-globe" aria-hidden="true" />
+          <i className="ph ph-check-circle" aria-hidden="true" />
           <span>{toast.text}</span>
         </div>
       ) : null}

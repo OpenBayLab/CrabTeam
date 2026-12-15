@@ -1,28 +1,13 @@
 import { convTitle, memberName, peerOnline, rowKey } from "../derive";
 import { useI18n } from "../i18n";
-import type { Conversation, HubInfo, Member, Team } from "../types";
-import { Face } from "./Face";
-
-function Cluster({ text, members }: { text: string; members: Member[] }) {
-  if (!members.length) return null;
-  const shown = members.length > 10 ? members.slice(0, 10) : members;
-  const extra = members.length - shown.length;
-  return (
-    <span className="pres">
-      {text}
-      <span className="faces">
-        {shown.map((member) => <Face key={member.user_id} id={member.user_id} name={member.display_name} size="xs" />)}
-        {extra ? <i className="face xs more">+{extra}</i> : null}
-      </span>
-    </span>
-  );
-}
+import type { Conversation, HubInfo, Team } from "../types";
 
 export function Header({
   team,
   conv,
   hubs,
   railOn,
+  onBack,
   onToggle,
   onMembers,
 }: {
@@ -30,6 +15,7 @@ export function Header({
   conv: Conversation | null;
   hubs: HubInfo[];
   railOn: boolean;
+  onBack: () => void;
   onToggle: () => void;
   onMembers: () => void;
 }) {
@@ -47,14 +33,35 @@ export function Header({
   const online = !!(team && conv && peerOnline(team, conv));
   return (
     <header>
+      <button
+        className="act ghost ico"
+        id="chatBack"
+        type="button"
+        aria-label={t("board.backToList")}
+        data-tip={t("board.backToList")}
+        onClick={onBack}
+      >
+        <i className="ph ph-arrow-left" aria-hidden="true" />
+      </button>
       <div className="head">
         <h1 id="title">{title}</h1>
         <small id="sub" hidden={!show}>
           {conv?.type === "group" ? (
-            <button type="button" className="pres-btn" title={t("header.viewMembers")} aria-haspopup="dialog" onClick={onMembers}>
-              <Cluster text={t("header.onlineCount", { count: onlineMembers.length })} members={onlineMembers} />
-              <Cluster text={t("header.offlineCount", { count: offlineMembers.length })} members={offlineMembers} />
-            </button>
+            onlineMembers.length || offlineMembers.length ? (
+              <button type="button" className="pres-btn" data-tip={t("header.viewMembers")} onClick={onMembers}>
+                {onlineMembers.length ? (
+                  <span className="pres">
+                    <i className="lamp ok" aria-hidden="true" />
+                    {t("header.onlineCount", { count: onlineMembers.length })}
+                  </span>
+                ) : null}
+                {offlineMembers.length ? (
+                  <span className="pres pres-off">
+                    {t("header.offlineCount", { count: offlineMembers.length })}
+                  </span>
+                ) : null}
+              </button>
+            ) : null
           ) : (
             <span className="live" role="status"><i className={`lamp${online ? " ok" : ""}`} aria-hidden="true" />{online ? t("common.online") : t("common.offline")}</span>
           )}
@@ -67,11 +74,12 @@ export function Header({
         type="button"
         hidden={!conv}
         aria-label={t("header.more")}
+        data-tip={railOn && conv ? t("common.closeOf", { name: t("rail.label") }) : t("rail.label")}
         aria-expanded={railOn && !!conv}
         aria-controls="rail"
         onClick={onToggle}
       >
-        <span className="dots" aria-hidden="true"><i /><i /><i /></span>
+        <i className="ph ph-dots-three" aria-hidden="true" />
       </button>
     </header>
   );

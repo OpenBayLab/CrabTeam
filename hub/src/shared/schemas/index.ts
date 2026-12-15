@@ -82,11 +82,13 @@ export const TokensFileSchema = z.object({
 });
 
 export const CodeRecordSchema = z.object({
+  invite_id: z.string().min(1).nullable(),
   sha256: z.string().min(1),
   kind: z.enum(["admin", "invite", "login"]),
   team_id: z.string().nullable(),
   user_id: z.string().nullable(),
   display_name: nameSchema.nullable(),
+  created_at: ms,
   used_at: msOrNull,
 });
 
@@ -170,9 +172,16 @@ export const ManagerFileSchema = z.object({
   last_time_wake_at: msOrNull,
 });
 
+const BriefAckMapSchema = z.record(z.string().min(1), z.number().int().positive());
+
 export const AckRequestSchema = z.object({
   delivered: z.record(z.string().min(1), z.number().int().nonnegative()),
   last_time_wake_at: msOrNull.optional(),
+  briefs: BriefAckMapSchema.optional(),
+}).strict();
+
+export const AvatarAckRequestSchema = z.object({
+  briefs: BriefAckMapSchema,
 }).strict();
 
 export const ParticipantSchema = z.object({
@@ -254,7 +263,6 @@ const DeliverableSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   description: z.string(),
-  acceptance: z.string(),
 }).strict();
 
 const MilestoneSchema = z.object({
@@ -379,11 +387,27 @@ export const PutProgressRequestSchema = z.object({
 }).strip();
 
 export const PatchTodoRequestSchema = z.object({
+  title: z.string().trim().min(1).optional(),
+  requirements: z.string().optional(),
   check_at: ms.optional(),
   due_at: ms.optional(),
   assignee: z.string().min(1).optional(),
   status: TodoSchema.shape.status.optional(),
   note: z.string().optional(),
+}).strict();
+
+export const TodoBriefReasonSchema = z.enum(["assigned", "updated", "rejected", "manual"]);
+
+export const TodoBriefStateSchema = z.object({
+  rev: z.number().int().positive(),
+  assignee: z.string().min(1),
+  reason: TodoBriefReasonSchema,
+  updated_at: ms,
+  delivered: z.record(z.string().min(1), z.number().int().nonnegative()),
+}).strict();
+
+export const BriefsFileSchema = z.object({
+  todos: z.record(z.string().min(1), TodoBriefStateSchema),
 }).strict();
 
 export const MilestoneStatusRequestSchema = z.object({
@@ -469,3 +493,6 @@ export type QuestionCardPayload = z.infer<typeof QuestionCardPayloadSchema>;
 export type AnswerPayload = z.infer<typeof AnswerPayloadSchema>;
 export type Todo = z.infer<typeof TodoSchema>;
 export type ProgressFile = z.infer<typeof ProgressSchema>;
+export type TodoBriefReason = z.infer<typeof TodoBriefReasonSchema>;
+export type TodoBriefState = z.infer<typeof TodoBriefStateSchema>;
+export type BriefsFile = z.infer<typeof BriefsFileSchema>;

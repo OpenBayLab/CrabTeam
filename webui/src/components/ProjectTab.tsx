@@ -1,22 +1,17 @@
-import { Fragment, useEffect, useRef, useState } from "react";
-import { getPlan, getProject } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { getPlan } from "../api";
 import {
   daysLeft,
   deliverablesOf,
   fmtDue,
   isAdmin,
   isLate,
-  memberName,
   msStatusLabel,
   shortDay,
-  stampText,
-  todoLabel,
 } from "../derive";
 import { useI18n, type TranslateFn } from "../i18n";
-import type { HubInfo, Milestone, PlanDoc, ProgressDoc, Team, Todo } from "../types";
+import type { HubInfo, Milestone, PlanDoc, ProjectView, Team, Todo } from "../types";
 import { Wait } from "../wait";
-import { Face } from "./Face";
-import { Liquid } from "./Liquid";
 
 function levelOf(items: Milestone[]): Record<string, number> {
   const lv: Record<string, number> = {};
@@ -40,43 +35,141 @@ function progressOf(id: string, states: Record<string, string>, todos: Todo[]): 
   return list.length ? list.filter((item) => item.status === "done").length / list.length : 0;
 }
 
+let dagMeasureCtx: CanvasRenderingContext2D | null | undefined;
+
+function measureDagWidth(text: string, fontSpec: string, fontPx: number): number {
+  if (dagMeasureCtx === undefined) {
+    dagMeasureCtx = typeof document !== "undefined" ? document.createElement("canvas").getContext("2d") : null;
+  }
+  if (dagMeasureCtx) {
+    const family = typeof document !== "undefined" && document.body
+      ? (getComputedStyle(document.body).fontFamily || "sans-serif")
+      : "sans-serif";
+    dagMeasureCtx.font = `${fontSpec} ${family}`;
+    return dagMeasureCtx.measureText(text).width;
+  }
+  let width = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    width += cp > 0x2e7f ? fontPx * 1.02 : fontPx * 0.58;
+  }
+  return width;
+}
+
+function wrapDagText(raw: string, maxWidth: number, fontSpec: string, fontPx: number): string[] {
+  const clean = (raw || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [""];
+  const tokens = clean.match(/[A-Za-z0-9_./:-]+|\s+|./gu) || [clean];
+  const lines: string[] = [];
+  let cur = "";
+  const pushCharSplit = (word: string) => {
+    for (const ch of word) {
+      const cand = cur + ch;
+      if (cur && measureDagWidth(cand, fontSpec, fontPx) > maxWidth) {
+        lines.push(cur.trimEnd());
+        cur = ch;
+      } else {
+        cur = cand;
+      }
+    }
+  };
+  for (const tok of tokens) {
+    if (!cur && /^\s+$/.test(tok)) continue;
+    const cand = cur + tok;
+    if (measureDagWidth(cand, fontSpec, fontPx) <= maxWidth) {
+      cur = cand;
+      continue;
+    }
+    if (cur.trim()) {
+      lines.push(cur.trimEnd());
+      cur = "";
+      if (/^\s+$/.test(tok)) continue;
+    }
+    if (measureDagWidth(tok, fontSpec, fontPx) <= maxWidth) {
+      cur = tok;
+    } else {
+      pushCharSplit(tok);
+    }
+  }
+  if (cur.trim()) lines.push(cur.trimEnd());
+  return lines.length ? lines : [clean];
+}
+
 function Dag({
   milestones,
   states,
   todos,
-  selected,
-  onSelect,
   t,
 }: {
   milestones: Milestone[];
   states: Record<string, string>;
   todos: Todo[];
-  selected: string;
-  onSelect: (id: string) => void;
   t: TranslateFn;
 }) {
+  const [, setFontTick] = useState(0);
+  useEffect(() => {
+    let stop = false;
+    document.fonts?.ready?.then(() => {
+      if (!stop) setFontTick((n) => n + 1);
+    }).catch(() => undefined);
+    return () => { stop = true; };
+  }, []);
+
   if (!milestones.length) return null;
   const lv = levelOf(milestones);
-  const cols: Record<number, string[]> = {};
+  const rows: Record<number, string[]> = {};
   milestones.forEach((item) => {
     const key = lv[item.id] || 0;
-    (cols[key] ||= []).push(item.id);
+    (rows[key] ||= []).push(item.id);
   });
-  const rowsMax = Math.max(...Object.values(cols).map((ids) => ids.length));
-  const W = 204;
-  const H = 56;
-  const GX = 48;
-  const GY = 18;
+  const W = 236;
+  const GX = 24;
+  const GY = 40;
   const P = 22;
-  const width = P * 2 + Object.keys(cols).length * (W + GX) - GX;
-  const height = P * 2 + rowsMax * (H + GY) - GY;
-  const pos: Record<string, { x: number; y: number }> = {};
-  Object.entries(cols).forEach(([level, ids]) => {
-    const off = (height - (ids.length * (H + GY) - GY)) / 2;
-    ids.forEach((id, index) => {
-      pos[id] = { x: P + Number(level) * (W + GX), y: off + index * (H + GY) };
-    });
+  const TITLE_LH = 17;
+  const SUB_LH = 15;
+  const meta: Record<string, {
+    titleLines: string[];
+    subLines: string[];
+    firstTitleY: number;
+    firstSubY: number;
+    h: number;
+  }> = {};
+  milestones.forEach((item) => {
+    const st = states[item.id] || "pending";
+    const stText = msStatusLabel(st, t);
+    const titleLines = wrapDagText(item.title, 164, "700 12.5px", 12.5);
+    const subLines = wrapDagText(`${item.id} · ${shortDay(item.deadline)} · ${stText}`, 168, "400 12px", 12);
+    const single = titleLines.length === 1 && subLines.length === 1;
+    const firstTitleY = single ? 25 : 23;
+    const lastTitleY = firstTitleY + (titleLines.length - 1) * TITLE_LH;
+    const firstSubY = single ? 42 : lastTitleY + 18;
+    const lastSubY = firstSubY + (subLines.length - 1) * SUB_LH;
+    const h = single ? 58 : lastSubY + 15;
+    meta[item.id] = { titleLines, subLines, firstTitleY, firstSubY, h };
   });
+
+  const sortedLevels = Object.keys(rows).map(Number).sort((a, b) => a - b);
+  const colsMax = Math.max(...sortedLevels.map((level) => rows[level].length));
+  const width = P * 2 + colsMax * W + (colsMax - 1) * GX;
+  const pos: Record<string, { x: number; y: number; h: number }> = {};
+  let cursorY = P;
+  sortedLevels.forEach((level, idx) => {
+    const ids = rows[level];
+    const rowH = Math.max(...ids.map((id) => meta[id]?.h ?? 58));
+    const rowW = ids.length * W + (ids.length - 1) * GX;
+    const off = (width - rowW) / 2;
+    ids.forEach((id, index) => {
+      const nodeH = meta[id]?.h ?? 58;
+      pos[id] = {
+        x: off + index * (W + GX),
+        y: cursorY + Math.round((rowH - nodeH) / 2),
+        h: nodeH,
+      };
+    });
+    cursorY += rowH + (idx < sortedLevels.length - 1 ? GY : 0);
+  });
+  const height = cursorY + P;
   const C = 2 * Math.PI * 11;
   return (
     <div className="dag">
@@ -85,38 +178,38 @@ function Dag({
           const from = pos[dep];
           const to = pos[item.id];
           if (!from || !to) return null;
+          const sx = from.x + W / 2;
+          const sy = from.y + from.h;
+          const tx = to.x + W / 2;
+          const ty = to.y;
+          const cy = (sy + ty) / 2;
           const live = states[dep] === "done" && states[item.id] === "active";
-          const d = `M${from.x + W} ${from.y + H / 2} C${from.x + W + GX / 2} ${from.y + H / 2}, ${to.x - GX / 2} ${to.y + H / 2}, ${to.x} ${to.y + H / 2}`;
-          return <path key={`${dep}-${item.id}`} className={live ? "edge live" : "edge"} d={d} />;
+          return <path key={`${dep}-${item.id}`} className={live ? "edge live" : "edge"} d={`M${sx} ${sy} C${sx} ${cy}, ${tx} ${cy}, ${tx} ${ty}`} />;
         }))}
         {milestones.map((item) => {
           const at = pos[item.id];
-          if (!at) return null;
+          const info = meta[item.id];
+          if (!at || !info) return null;
           const pr = progressOf(item.id, states, todos);
           const st = states[item.id] || "pending";
-          const stText = msStatusLabel(st, t);
           const cx = at.x + 24;
-          const cy = at.y + H / 2;
+          const cy = at.y + at.h / 2;
+          const tx = at.x + 44;
           return (
-            <g
-              key={item.id}
-              className={`nd s-${st}${selected === item.id ? " is-sel" : ""}`}
-              role="button"
-              tabIndex={0}
-              aria-pressed={selected === item.id}
-              aria-label={t("project.filterNodeLabel", { title: item.title, status: stText, percent: Math.round(pr * 100) })}
-              onClick={() => onSelect(item.id)}
-              onKeyDown={(ev) => {
-                if (ev.key !== "Enter" && ev.key !== " ") return;
-                ev.preventDefault();
-                onSelect(item.id);
-              }}
-            >
-              <rect x={at.x} y={at.y} width={W} height={H} rx={14} />
+            <g key={item.id} className={`nd s-${st}`}>
+              <rect x={at.x} y={at.y} width={W} height={at.h} rx={14} />
               <circle className="ring-bg" cx={cx} cy={cy} r={11} />
               <circle className="ring" cx={cx} cy={cy} r={11} strokeDasharray={`${C * pr} ${C}`} transform={`rotate(-90 ${cx} ${cy})`} />
-              <text x={at.x + 44} y={at.y + 24}>{item.title}</text>
-              <text className="sub" x={at.x + 44} y={at.y + 41}>{item.id} · {shortDay(item.deadline)} · {stText}</text>
+              <text x={tx} y={at.y + info.firstTitleY}>
+                {info.titleLines.map((line, idx) => (
+                  <tspan key={idx} x={tx} dy={idx === 0 ? 0 : TITLE_LH}>{line}</tspan>
+                ))}
+              </text>
+              <text className="sub" x={tx} y={at.y + info.firstSubY}>
+                {info.subLines.map((line, idx) => (
+                  <tspan key={idx} x={tx} dy={idx === 0 ? 0 : SUB_LH}>{line}</tspan>
+                ))}
+              </text>
             </g>
           );
         })}
@@ -128,153 +221,149 @@ function Dag({
 export function ProjectTab({
   team,
   hubs,
+  project,
+  projectLoaded,
   version,
-  revision,
+  draftVersion,
   onError,
 }: {
   team: Team;
   hubs: HubInfo[];
+  project: ProjectView | undefined;
+  projectLoaded: boolean;
   version: number;
-  revision: number;
+  draftVersion: number;
   onError: (err: unknown) => void;
 }) {
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
   const [ver, setVer] = useState(version);
-  const [latest, setLatest] = useState<PlanDoc | null>(null);
-  const [hero, setHero] = useState<PlanDoc | null>(null);
-  const [progress, setProgress] = useState<ProgressDoc | null>(null);
-  const [loaded, setLoaded] = useState(false);
-  const [wait, setWait] = useState(true);
-  const [mine, setMine] = useState(false);
-  const [sel, setSel] = useState("");
-  const [open, setOpen] = useState<Record<string, boolean>>({});
+  const [fetched, setFetched] = useState<{ key: string; doc: PlanDoc } | null>(null);
+  const [wait, setWait] = useState(false);
   const report = useRef(onError);
   report.current = onError;
+
   useEffect(() => {
+    setVer(version);
+  }, [team.team_id, version]);
+
+  const latest = project?.plan ?? null;
+  const targetVer = ver || latest?.version || draftVersion || 0;
+  const needFetch = Boolean(projectLoaded && targetVer > 0 && (!latest || targetVer !== latest.version));
+  const fetchKey = needFetch ? `${team.team_id}:${targetVer}` : "";
+
+  useEffect(() => {
+    if (!fetchKey || !targetVer) {
+      setWait(false);
+      return;
+    }
     let stop = false;
-    getProject(team.team_id).then(async (proj) => {
-      if (stop) return;
-      setLatest(proj.plan);
-      setProgress(proj.progress);
-      const current = ver || proj.plan?.version || 0;
-      if (proj.plan && current === proj.plan.version) setHero(proj.plan);
-      else if (current) {
-        try {
-          const old = await getPlan(team.team_id, current);
-          if (!stop) setHero(old);
-        } catch (err) {
-          if (!stop) {
-            report.current(err);
-            setHero(proj.plan);
-          }
-        }
-      } else if (!stop) setHero(null);
-      if (!stop) setLoaded(true);
+    setWait(true);
+    getPlan(team.team_id, targetVer).then((doc) => {
+      if (!stop) setFetched({ key: fetchKey, doc });
     }).catch((err: unknown) => {
       if (!stop) report.current(err);
     }).finally(() => {
       if (!stop) setWait(false);
     });
     return () => { stop = true; };
-  }, [team.team_id, ver, revision]);
-  if (wait) return <div className="tab-pad" aria-busy="true"><Wait on /></div>;
-  if (!loaded) return null;
-  if (!hero) {
-    return <div className="pj-empty"><i className="ph ph-target" aria-hidden="true" /><b>{t("project.noPlan")}</b><p>{isAdmin(team, hubs) ? t("project.noPlanAdmin") : t("project.noPlanMember")}</p></div>;
+  }, [team.team_id, targetVer, fetchKey]);
+
+  if (!projectLoaded || (needFetch && wait && fetched?.key !== fetchKey)) {
+    return <div className="tab-pad" aria-busy="true"><Wait on /></div>;
   }
-  const graph = latest || hero;
+
+  const hero = !needFetch ? latest : (fetched?.key === fetchKey ? fetched.doc : latest);
+  if (!hero) {
+    return (
+      <div className="pj-empty">
+        <i className="ph ph-target" aria-hidden="true" />
+        <b>{t("project.noPlan")}</b>
+        <p>{isAdmin(team, hubs) ? t("project.noPlanAdmin") : t("project.noPlanMember")}</p>
+      </div>
+    );
+  }
+
+  const isDraft = hero.status === "draft" || (!latest && targetVer > 0) || Boolean(latest && targetVer > (latest.version || 0));
+  const graph = latest && !isDraft ? latest : hero;
   const milestones = graph.milestones || [];
-  const states = progress?.milestone_states || {};
-  const todos = progress?.todos || [];
-  const count = latest?.version || hero.version || 0;
-  const shown = ver || hero.version || 0;
+  const states = project?.progress?.milestone_states || {};
+  const todos = project?.progress?.todos || [];
+  const officialCount = latest?.version || 0;
+  const shown = targetVer || hero.version || 1;
   const dels = deliverablesOf(hero);
-  const deadline = (latest || hero).final_deadline;
-  const pc = milestones.length ? Math.round(milestones.reduce((sum, item) => sum + progressOf(item.id, states, todos), 0) / milestones.length * 100) : 0;
+  const deadline = graph.final_deadline || hero.final_deadline;
+  const pc = milestones.length
+    ? Math.round(milestones.reduce((sum, item) => sum + progressOf(item.id, states, todos), 0) / milestones.length * 100)
+    : 0;
   const lateN = todos.filter((item) => isLate(item, team.utc_offset)).length;
-  const colon = locale === "zh-CN" ? "：" : ": ";
-  const sep = t("common.listSep");
-  let list = todos;
-  if (mine) list = list.filter((item) => item.assignee === team.self_user_id);
-  if (sel) list = list.filter((item) => item.milestone_id === sel);
+
   return (
     <div className="pj">
       <div className="pj-hero">
         <div className="vers">
-          {Array.from({ length: count }, (_, index) => index + 1).map((item) => (
-            <button type="button" key={item} className={item === shown ? "on" : ""} aria-current={item === shown ? "true" : undefined} aria-label={t("project.planVersionOf", { version: item })} onClick={() => { if (item === shown) return; setWait(true); setVer(item); }}>v{item}</button>
-          ))}
+          {officialCount > 0 ? Array.from({ length: officialCount }, (_, index) => index + 1).map((item) => (
+            <button
+              type="button"
+              key={item}
+              className={item === shown ? "on" : ""}
+              aria-current={item === shown ? "true" : undefined}
+              aria-label={t("project.planVersionOf", { version: item })}
+              onClick={() => { if (item !== shown) setVer(item); }}
+            >
+              v{item}
+            </button>
+          )) : null}
+          {isDraft ? (
+            <>
+              <button
+                type="button"
+                className={shown === (hero.version || shown) ? "on" : ""}
+                aria-current="true"
+                aria-label={t("project.planVersionOf", { version: hero.version || shown })}
+              >
+                v{hero.version || shown}
+              </button>
+              <span className="tag need">{t("project.draftTag")}</span>
+            </>
+          ) : null}
         </div>
         <h3>{hero.name || team.name}</h3>
-        {hero.description ? <p>{hero.description}</p> : null}
+        {hero.description ? <p>{hero.description}</p> : (isDraft && hero.change_note ? <p>{hero.change_note}</p> : null)}
         {dels.length ? (
           <ul className="pj-dels">
-            {dels.map((item) => <li key={`${item.need}:${item.name}`}>{item.need ? <span className="tag need">{t("project.requiredTag")}</span> : null}{item.name}</li>)}
+            {dels.map((item) => (
+              <li key={item.id}>
+                <div className="pj-del-head">
+                  {item.need ? <span className="tag need">{t("project.requiredTag")}</span> : null}
+                  <span className="pj-del-name">{item.name}</span>
+                </div>
+                {item.description ? <div className="pj-del-desc">{item.description}</div> : null}
+              </li>
+            ))}
           </ul>
         ) : null}
       </div>
-      <div className="kpis">
-        <div className="kpi"><small>{t("project.totalProgress")}</small><b>{pc}%</b></div>
-        <div className={`kpi${lateN ? " red" : ""}`}><small>{t("project.overdueTodos")}</small><b>{lateN}</b></div>
-        <div className="kpi"><small>{t("project.ddlLeft")}</small><b>{daysLeft(deadline, team.utc_offset, t)}</b></div>
-        <div className="kpi"><small>{t("project.ddl")}</small><b>{fmtDue(deadline, team.utc_offset, t)}</b></div>
-      </div>
-      <div className="sec-t">{t("project.dagLabel")}<small>{t("project.clickNodeHint")}</small></div>
-      <Dag milestones={milestones} states={states} todos={todos} selected={sel} onSelect={(id) => setSel((cur) => cur === id ? "" : id)} t={t} />
-      <div className="sec-t">
-        {t("project.progressTable")}
-        {sel ? <small>{sel} · <button type="button" className="link" onClick={() => setSel("")}>{t("project.clearFilter")}</button></small> : null}
-        <Liquid seg label={t("project.todoScope")} instantKey={`todos:${locale}`}>
-          <button type="button" className={mine ? "on" : ""} aria-pressed={mine} onClick={() => setMine(true)}>{t("project.myTodos")}</button>
-          <button type="button" className={mine ? "" : "on"} aria-pressed={!mine} onClick={() => setMine(false)}>{t("project.allTodos")}</button>
-        </Liquid>
-      </div>
-      <div className="tbl">
-        <table className="tt">
-          <thead>
-            <tr><th scope="col">{t("project.colTask")}</th><th scope="col" className="c-mid">{t("project.colMilestone")}</th><th scope="col">{t("project.colAssignee")}</th><th scope="col">{t("project.colDue")}</th><th scope="col" className="c-chk">{t("project.colCheck")}</th><th scope="col">{t("project.colStatus")}</th></tr>
-          </thead>
-          <tbody>
-            {list.length ? list.map((todo) => {
-              const late = isLate(todo, team.utc_offset);
-              const who = memberName(team, todo.assignee, t);
-              const actor = (by: string) => by === "manager" ? "manager" : memberName(team, by, t);
-              return (
-                <Fragment key={todo.id}>
-                  <tr className={`r${late ? " is-late" : ""}`}>
-                    <td>
-                      <button
-                        type="button"
-                        className="link"
-                        aria-expanded={!!open[todo.id]}
-                        aria-controls={`todo-${todo.id}`}
-                        aria-label={open[todo.id] ? t("project.collapseTodo", { title: todo.title }) : t("project.expandTodo", { title: todo.title })}
-                        onClick={() => setOpen((prev) => ({ ...prev, [todo.id]: !prev[todo.id] }))}
-                      >
-                        {todo.title}
-                      </button>
-                    </td>
-                    <td className="mid c-mid">{todo.milestone_id}</td>
-                    <td><span className="who2"><Face id={todo.assignee} name={who} size="sm" />{who}</span></td>
-                    <td className="due">{fmtDue(todo.due_at, team.utc_offset, t)}</td>
-                    <td className="c-chk">{todo.check_at !== todo.due_at ? fmtDue(todo.check_at, team.utc_offset, t) : <span className="same">{t("project.sameAsDue")}</span>}</td>
-                    <td><span className={`tag ${todo.status}`}>{todoLabel(todo.status, t)}</span>{late ? " " : null}{late ? <span className="tag late">{t("project.overdue")}</span> : null}</td>
-                  </tr>
-                  <tr className="x" id={`todo-${todo.id}`} hidden={!open[todo.id]}>
-                    <td colSpan={6}>
-                      <b>{t("project.requirements")}</b>{todo.requirements || ""}
-                      {todo.files?.length ? <><br /><b>{t("project.submittedFiles")}</b>{todo.files.join(sep)}</> : null}
-                      {(todo.history || []).map((item, index) => (
-                        <div key={index}><b>{stampText(item.at)}</b> {actor(item.by)}{colon}{item.note || ""}</div>
-                      ))}
-                    </td>
-                  </tr>
-                </Fragment>
-              );
-            }) : <tr><td className="empty-row" colSpan={6}>{t("project.noMatchingTodos")}</td></tr>}
-          </tbody>
-        </table>
-      </div>
+      {isDraft && !latest ? (
+        <div className="kpis">
+          <div className="kpi"><small>{t("feed.milestone")}</small><b>{milestones.length}</b></div>
+          <div className="kpi"><small>{t("feed.requiredDeliverables")}</small><b>{(hero.required_deliverables || []).length}</b></div>
+          <div className="kpi"><small>{t("project.ddlLeft")}</small><b>{daysLeft(deadline, team.utc_offset, t)}</b></div>
+          <div className="kpi"><small>{t("project.ddl")}</small><b>{fmtDue(deadline, team.utc_offset, t)}</b></div>
+        </div>
+      ) : (
+        <div className="kpis">
+          <div className="kpi"><small>{t("project.totalProgress")}</small><b>{pc}%</b></div>
+          <div className={`kpi${lateN ? " red" : ""}`}><small>{t("project.overdueTodos")}</small><b>{lateN}</b></div>
+          <div className="kpi"><small>{t("project.ddlLeft")}</small><b>{daysLeft(deadline, team.utc_offset, t)}</b></div>
+          <div className="kpi"><small>{t("project.ddl")}</small><b>{fmtDue(deadline, team.utc_offset, t)}</b></div>
+        </div>
+      )}
+      {milestones.length ? (
+        <>
+          <div className="sec-t">{t("project.dagLabel")}</div>
+          <Dag milestones={milestones} states={states} todos={todos} t={t} />
+        </>
+      ) : null}
     </div>
   );
 }

@@ -27,6 +27,12 @@ export interface Identity {
   team_id: string | null;
 }
 
+export interface PendingInvite {
+  invite_id: string;
+  display_name: string;
+  created_at: number;
+}
+
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -162,11 +168,13 @@ export function createAuth(store: Store, opts?: {
         await saveUsers({ users: [...users.users, created] });
         await saveCodes({
           codes: [...codes.codes, {
+            invite_id: null,
             sha256: sha256(code),
             kind: "admin",
             team_id: null,
             user_id: created.user_id,
             display_name: parsed,
+            created_at: created.created_at,
             used_at: null,
           }],
         });
@@ -214,11 +222,13 @@ export function createAuth(store: Store, opts?: {
               ? { ...item, used_at: stamp }
               : item
           )), {
+            invite_id: null,
             sha256: sha256(code),
             kind: "admin" as const,
             team_id: null,
             user_id: admin.user_id,
             display_name: admin.display_name,
+            created_at: stamp,
             used_at: null,
           }],
         });
@@ -295,24 +305,69 @@ export function createAuth(store: Store, opts?: {
       });
     },
 
-    async issueInviteCode(teamId: string, displayName: string): Promise<string> {
+    async issueInviteCode(teamId: string, displayName: string): Promise<PendingInvite & { code: string }> {
       const code = secret();
+      const inviteId = newId("inv_");
       const name = parseName(displayName);
-      await store.withLock("auth", async () => {
+      const stamp = await store.withLock("auth", async () => {
         const current = await loadCodes();
+        if (current.codes.some((item) => (
+          item.kind === "invite" && item.team_id === teamId && item.used_at === null && item.display_name === name
+        ))) {
+          throw Errors.invalidRequest("该成员处于未加入状态，请先在列表中移除后再重新生成");
+        }
+        const createdAt = now();
         const next: CodesFile = {
           codes: [...current.codes, {
+            invite_id: inviteId,
             sha256: sha256(code),
             kind: "invite",
             team_id: teamId,
             user_id: null,
             display_name: name,
+            created_at: createdAt,
             used_at: null,
           }],
         };
         await saveCodes(next);
+        return createdAt;
       });
-      return code;
+      return { invite_id: inviteId, display_name: name, created_at: stamp, code };
+    },
+
+    async listInvites(teamId: string): Promise<PendingInvite[]> {
+      return store.withLock("auth", async () => {
+        const current = await loadCodes();
+        return current.codes.flatMap((item) => (
+          item.kind === "invite" && item.team_id === teamId && item.used_at === null && item.invite_id && item.display_name
+            ? [{ invite_id: item.invite_id, display_name: item.display_name, created_at: item.created_at }]
+            : []
+        ));
+      });
+    },
+
+    async hasPendingInvite(teamId: string, displayName: string): Promise<boolean> {
+      const name = parseName(displayName);
+      return store.withLock("auth", async () => {
+        const current = await loadCodes();
+        return current.codes.some((item) => (
+          item.kind === "invite" && item.team_id === teamId && item.used_at === null && item.display_name === name
+        ));
+      });
+    },
+
+    async revokeInvite(teamId: string, inviteId: string): Promise<void> {
+      await store.withLock("auth", async () => {
+        const current = await loadCodes();
+        const index = current.codes.findIndex((item) => (
+          item.kind === "invite" && item.team_id === teamId && item.invite_id === inviteId && item.used_at === null
+        ));
+        if (index < 0) throw Errors.notFound();
+        const stamp = now();
+        await saveCodes({
+          codes: current.codes.map((item, i) => (i === index ? { ...item, used_at: stamp } : item)),
+        });
+      });
     },
 
     async issueLoginCode(teamId: string, userId: string, displayName: string): Promise<string> {
@@ -330,11 +385,13 @@ export function createAuth(store: Store, opts?: {
         });
         await saveCodes({
           codes: [...codes, {
+            invite_id: null,
             sha256: sha256(code),
             kind: "login",
             team_id: teamId,
             user_id: userId,
             display_name: name,
+            created_at: stamp,
             used_at: null,
           }],
         });

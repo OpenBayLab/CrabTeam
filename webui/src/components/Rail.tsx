@@ -1,31 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { downloadUrl, fileUrl } from "../api";
-import { fmtDue, isSelfAvatar, senderName, sizeText } from "../derive";
+import { clipText, fmtDue, isSelfAvatar, msgPreview, senderName, sizeText } from "../derive";
 import { useI18n, type TranslateFn } from "../i18n";
 import type { Conversation, Message, Team } from "../types";
 import { DownloadButton } from "./DownloadButton";
 
-function clip(text: string, max: number): string {
-  const value = String(text || "").replace(/\s+/g, " ").trim();
-  return value.length <= max ? value : `${value.slice(0, max)}…`;
-}
-
-function preview(msg: Message, self: boolean, t: TranslateFn): string {
-  const sep = t("common.listSep");
-  if (msg.text) return String(msg.text).replace(/\s+/g, " ").trim();
-  if (msg.kind === "question_card") return (msg.payload?.questions || []).map((question) => question.q || "").join(" ");
-  if (msg.kind === "answer") {
-    const parts = (msg.payload?.answers || []).flatMap((answer) => [...(answer.selected || []), answer.other || ""]).filter(Boolean);
-    return parts.join(sep) || t("rail.answerPreview");
-  }
-  if (msg.kind === "plan_confirm") return msg.payload?.name || t("rail.planPreview");
-  if (msg.kind === "agent_setup") return t("feed.setupAgentHeading", { who: self ? "avatar" : "manager" });
-  if (msg.kind === "agent_error") return [msg.payload?.reason, msg.payload?.wake].filter(Boolean).join(" ") || t("feed.managerErrorHeading");
-  return (msg.files || []).map((file) => file.name).join(sep);
-}
-
 function hay(msg: Message, team: Team, self: boolean, t: TranslateFn): string {
-  return [preview(msg, self, t), senderName(team, msg.sender || {}, t), ...(msg.files || []).map((file) => file.name)].join("\n").toLowerCase();
+  return [msgPreview(msg, self, t), senderName(team, msg.sender || {}, t), ...(msg.files || []).map((file) => file.name)].join("\n").toLowerCase();
 }
 
 function Mark({ text, query }: { text: string; query: string }) {
@@ -98,7 +79,7 @@ export function Rail({
               <button type="button" id="rail-tab-files" role="tab" className={tab === "files" ? "on" : ""} aria-selected={tab === "files"} aria-controls="rail-panel-files" onClick={() => setTab("files")}>{t("rail.files")}</button>
               <button type="button" id="rail-tab-msgs" role="tab" className={tab === "msgs" ? "on" : ""} aria-selected={tab === "msgs"} aria-controls="rail-panel-msgs" onClick={() => { setTab("msgs"); focus.current = true; }}>{t("rail.messages")}</button>
             </div>
-            <button className="act ghost ico" type="button" aria-label={t("common.closeOf", { name: label })} onClick={onClose}><i className="ph ph-x" aria-hidden="true" /></button>
+            <button className="act ghost ico" type="button" aria-label={t("common.closeOf", { name: label })} data-tip={t("common.closeOf", { name: label })} onClick={onClose}><i className="ph ph-x" aria-hidden="true" /></button>
           </div>
           <div className="rail-q" hidden={tab !== "msgs"}>
             <i className="ph ph-magnifying-glass" aria-hidden="true" />
@@ -117,7 +98,7 @@ export function Rail({
                 if (hits[0]) onJump(hits[0].seq);
               }}
             />
-            <button className="act ghost ico" type="button" aria-label={t("rail.clearSearch")} hidden={!query} onClick={() => { setQuery(""); input.current?.focus(); }}><i className="ph ph-trash" aria-hidden="true" /></button>
+            <button className="act ghost ico" type="button" aria-label={t("rail.clearSearch")} data-tip={t("rail.clearSearch")} hidden={!query} onClick={() => { setQuery(""); input.current?.focus(); }}><i className="ph ph-trash" aria-hidden="true" /></button>
           </div>
           <div className="rail-b" role="tabpanel" id="rail-panel-files" aria-labelledby="rail-tab-files" hidden={tab !== "files"}>
             {files.length ? (
@@ -146,7 +127,7 @@ export function Rail({
                     <li key={msg.seq}>
                       <button type="button" className="drive-row" aria-label={t("rail.locateMessageOf", { target: `${who} · ${due}` })} onClick={() => onJump(msg.seq)}>
                         <span className="rt">
-                          <b><Mark text={clip(preview(msg, self, t), 52)} query={query} /></b>
+                          <b><Mark text={clipText(msgPreview(msg, self, t), 52)} query={query} /></b>
                           <small>{who} · {due}</small>
                         </span>
                       </button>

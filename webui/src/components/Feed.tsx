@@ -5,9 +5,9 @@ import {
   clock,
   dayLabel,
   isAdmin,
+  isRightSideMsg,
   isSelfAvatar,
   planDoneText,
-  richSegments,
   senderName,
   shortDay,
   sizeText,
@@ -16,8 +16,8 @@ import { useI18n, type TranslateFn } from "../i18n";
 import type { AnswerItem, Conversation, HubInfo, Message, PlanDoc, Question, Team } from "../types";
 import { ActIcon, useBusy, Wait } from "../wait";
 import { DownloadButton } from "./DownloadButton";
-import { Face } from "./Face";
 import { Logo } from "./Logo";
+import { Markdown } from "./Markdown";
 
 type Picks = Record<string, number[]>;
 type Others = Record<string, string>;
@@ -103,7 +103,11 @@ export function Feed({
   const ref = useRef<HTMLDivElement>(null);
   const seen = useRef(0);
   const stickTo = useRef(onStick);
+  const stickRef = useRef(stick);
+  const waitingRef = useRef(waiting);
   stickTo.current = onStick;
+  stickRef.current = stick;
+  waitingRef.current = waiting;
   const [flash, setFlash] = useState(0);
   const [picks, setPicks] = useState<Record<string, Picks>>({});
   const [others, setOthers] = useState<Record<string, Others>>({});
@@ -111,24 +115,40 @@ export function Feed({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
+    const pinIfStuck = () => {
+      const node = ref.current;
+      if (!node || waitingRef.current || !stickRef.current) return;
+      node.scrollTop = node.scrollHeight;
+    };
     const onScroll = () => {
       const node = ref.current;
-      if (!node) return;
+      if (!node || waitingRef.current) return;
       stickTo.current(node.scrollHeight - node.scrollTop - node.clientHeight < 48);
     };
     el.addEventListener("scroll", onScroll, { passive: true });
-    return () => el.removeEventListener("scroll", onScroll);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(pinIfStuck) : null;
+    ro?.observe(el);
+    let alive = true;
+    document.fonts?.ready.then(() => {
+      if (alive) pinIfStuck();
+    }).catch(() => undefined);
+    return () => {
+      alive = false;
+      ro?.disconnect();
+      el.removeEventListener("scroll", onScroll);
+    };
   }, []);
 
   useEffect(() => {
     if (!flash) return;
-    const timer = window.setTimeout(() => setFlash(0), 1200);
+    const timer = window.setTimeout(() => setFlash(0), 1850);
     return () => window.clearTimeout(timer);
   }, [flash]);
 
   useLayoutEffect(() => {
     const el = ref.current;
-    if (!el) return;
+    // waiting 期间消息尚未挂载到 DOM，须等到 waiting 结束真实渲染消息列表后再执行滚底或定位。
+    if (!el || waiting) return;
     if (jump && seen.current !== jump.n) {
       seen.current = jump.n;
       setFlash(0);
@@ -137,7 +157,7 @@ export function Feed({
       return () => cancelAnimationFrame(id);
     }
     if (stick) el.scrollTop = el.scrollHeight;
-  }, [messages, stick, conv?.conversation_id, jump]);
+  }, [messages, stick, conv?.conversation_id, jump, waiting, planLoaded]);
 
   let day = "";
   let body: ReactNode;
@@ -165,15 +185,35 @@ export function Feed({
       const mine = (sender.kind === "member" || sender.kind === "avatar") && sender.member_id === currentTeam.self_user_id;
       const name = sender.kind === "member" && mine ? t("common.me") : senderName(currentTeam, sender, t);
       const clickable = currentConv.type === "group" && sender.kind !== "system" && !mine;
-      const id = sender.kind === "manager" ? "manager" : (sender.member_id || "");
       const ai = sender.kind === "manager" || sender.kind === "avatar";
+      const onRight = isRightSideMsg(currentTeam, currentConv, sender, hubs);
+      const dmTip = clickable ? t("settings.dmOf", { name }) : "";
+      const whoNode = (
+        <>
+          {clickable && !onRight ? (
+            <button
+              type="button"
+              className="who-btn"
+              aria-label={dmTip}
+              data-tip={dmTip}
+              onClick={() => onPeer(sender.kind || "", sender.member_id || "")}
+            >
+              {name}
+            </button>
+          ) : (
+            <b>{name}</b>
+          )}
+          {ai ? <i className="ai" aria-hidden="true">AI</i> : null}
+        </>
+      );
       return (
         <Fragment key={msg.seq}>
           {head}
-          <article className={flashed ? "msg flash" : "msg"} data-seq={msg.seq} aria-label={stamp ? `${name} · ${stamp}` : name}>
-            <Face id={id} name={name} ai={ai} onClick={clickable ? () => onPeer(sender.kind || "", sender.member_id || "") : undefined} />
+          <article className={`msg${onRight ? " is-out" : ""}${flashed ? " flash" : ""}`} data-seq={msg.seq} aria-label={stamp ? `${name} · ${stamp}` : name}>
             <div className="col">
-              <div className="who"><b>{name}</b><time>{clock(msg.created_at)}</time></div>
+              <div className="who">
+                {onRight ? <><time>{clock(msg.created_at)}</time>{whoNode}</> : <>{whoNode}<time>{clock(msg.created_at)}</time></>}
+              </div>
               <Body
                 team={currentTeam}
                 conv={currentConv}
@@ -284,8 +324,9 @@ function Body({
   if (msg.kind === "plan_confirm" && payload) {
     const version = Number(payload.version) || 0;
     const done = planDoneText(version, plan, t);
+    const voided = !done && messages.some((item) => item.kind === "plan_confirm" && item.payload && item.seq > msg.seq);
     return (
-      <div className="qcard" role="group" aria-label={t("feed.planCardLabel", { version })}>
+      <div className={`qcard${voided ? " void" : ""}`} role="group" aria-label={t("feed.planCardLabel", { version })}>
         <div className="card-h"><i className="ph ph-scroll" aria-hidden="true" />{t("feed.planSubmitted")}<em>v{version}</em></div>
         <div className="card-b">
           <div className="pl-name">{payload.name || ""}</div>
@@ -297,10 +338,14 @@ function Body({
           {payload.change_note ? <div className="pl-note">{version > 1 ? t("feed.comparedToPrev") : ""}{payload.change_note}</div> : null}
         </div>
         <div className="card-f">
-          {done ? <span className="done-tag"><i className="ph ph-check-circle" aria-hidden="true" />{done}</span> : <span className="qhint">{t("feed.planWaitAdmin")}</span>}
+          {done
+            ? <span className="done-tag"><i className="ph ph-check-circle" aria-hidden="true" />{done}</span>
+            : voided
+              ? <span className="done-tag void"><i className="ph ph-minus-circle" aria-hidden="true" />{t("feed.planVoided")}</span>
+              : <span className="qhint">{t("feed.planWaitAdmin")}</span>}
           <span className="grow" />
           <button className="act line" type="button" aria-label={t("feed.viewFullOf", { version })} onClick={() => onPlan(version)}>{t("feed.viewFull")}</button>
-          {!done && planLoaded && admin && payload.draft_id ? (
+          {!done && !voided && planLoaded && admin && payload.draft_id ? (
             <BusyGo icon="check" text={t("common.confirm")} label={t("feed.confirmPlanOf", { version })} onClick={() => onConfirm(payload.draft_id || "")} />
           ) : null}
         </div>
@@ -309,7 +354,7 @@ function Body({
   }
   return (
     <>
-      <div className="txt">{richSegments(msg.text || "", team).map((part, index) => part.at ? <span className="at" key={index}>{part.text}</span> : <span key={index}>{part.text}</span>)}</div>
+      <div className="txt"><Markdown text={msg.text || ""} team={team} /></div>
       {(msg.files || []).map((file) => (
         <div className="file" key={file.file_id}>
           <div className="file-b"><b>{file.name}</b><small>{sizeText(file.size)}</small></div>

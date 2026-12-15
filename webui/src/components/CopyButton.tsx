@@ -1,15 +1,23 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 
 export function CopyButton({ url, auto = false, label }: { url: string; auto?: boolean; label?: string }) {
   const { t } = useI18n();
   const [done, setDone] = useState(false);
+  const timerRef = useRef(0);
+  useEffect(() => () => window.clearTimeout(timerRef.current), []);
   useEffect(() => {
-    if (!auto) return;
-    navigator.clipboard?.writeText(url).catch(() => undefined);
-    setDone(true);
-    const timer = window.setTimeout(() => setDone(false), 1000);
-    return () => window.clearTimeout(timer);
+    if (!auto || !navigator.clipboard?.writeText) return;
+    let cancelled = false;
+    navigator.clipboard.writeText(url).then(() => {
+      if (cancelled) return;
+      window.clearTimeout(timerRef.current);
+      setDone(true);
+      timerRef.current = window.setTimeout(() => setDone(false), 1000);
+    }).catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, [url, auto]);
   const action = done ? t("common.copied") : t("common.copy");
   return (
@@ -18,9 +26,12 @@ export function CopyButton({ url, auto = false, label }: { url: string; auto?: b
       type="button"
       aria-label={label ? t("common.actionOf", { action, name: label }) : undefined}
       onClick={() => {
-        navigator.clipboard?.writeText(url).catch(() => undefined);
-        setDone(true);
-        window.setTimeout(() => setDone(false), 1000);
+        if (!navigator.clipboard?.writeText) return;
+        navigator.clipboard.writeText(url).then(() => {
+          window.clearTimeout(timerRef.current);
+          setDone(true);
+          timerRef.current = window.setTimeout(() => setDone(false), 1000);
+        }).catch(() => undefined);
       }}
     >
       <i className={`ph ph-${done ? "check" : "copy"}`} aria-hidden="true" />

@@ -2,12 +2,14 @@ paths:
   manager:
     /crabteam-agent/system/: rw
     /crabteam-agent/system/skills/builtin/: r
+    /crabteam-agent/tasks/: rw
     /crabteam-agent/data/: r
     /crabteam-private/: r
     /crabteam-public/: rw
   avatar:
     /crabteam-agent/system/: rw
     /crabteam-agent/system/skills/builtin/: r
+    /crabteam-agent/tasks/: rw
     /crabteam-agent/data/: r
     /crabteam-private/: r
     /crabteam-public/: r
@@ -66,3 +68,4 @@ callers:
     - get_project
     - list_messages
     - reply_message
+    - submit_deliverable

@@ -89,8 +89,45 @@ describe("member lifecycle", () => {
       token: adminToken,
       body: { display_name: "B" },
     });
-    const rejoined = await json(port, "/v1/join", { method: "POST", body: { code: codeOf(String(again.payload.url)) } });
+    expect(again.status).toBe(200);
+    const pendingInviteId = String(again.payload.invite_id);
+    expect(pendingInviteId).toMatch(/^inv_/);
+    const syncWithPending = await json(port, "/v1/sync", { token: adminToken });
+    expect(((syncWithPending.payload.teams as { invites: { invite_id: string; display_name: string }[] }[])[0]?.invites)).toEqual([
+      expect.objectContaining({ invite_id: pendingInviteId, display_name: "B" }),
+    ]);
+    const dupPending = await json(port, `/v1/teams/${teamId}/invites`, {
+      method: "POST",
+      token: adminToken,
+      body: { display_name: "B" },
+    });
+    expect(dupPending.status).toBe(400);
+    const adminId = String((bound.payload.user as { user_id: string }).user_id);
+    const clashRename = await json(port, `/v1/teams/${teamId}/members/${adminId}`, {
+      method: "PATCH",
+      token: adminToken,
+      body: { display_name: "B" },
+    });
+    expect(clashRename.status).toBe(400);
+    const dropInvite = await json(port, `/v1/teams/${teamId}/invites/${pendingInviteId}`, {
+      method: "DELETE",
+      token: adminToken,
+    });
+    expect(dropInvite.status).toBe(200);
+    const staleJoin = await json(port, "/v1/join", { method: "POST", body: { code: codeOf(String(again.payload.url)) } });
+    expect(staleJoin.status).toBe(409);
+    expect(staleJoin.payload.code).toBe("code_used");
+
+    const regenerated = await json(port, `/v1/teams/${teamId}/invites`, {
+      method: "POST",
+      token: adminToken,
+      body: { display_name: "B" },
+    });
+    expect(regenerated.status).toBe(200);
+    const rejoined = await json(port, "/v1/join", { method: "POST", body: { code: codeOf(String(regenerated.payload.url)) } });
     expect(rejoined.status).toBe(200);
+    const syncAfterJoin = await json(port, "/v1/sync", { token: adminToken });
+    expect(((syncAfterJoin.payload.teams as { invites: unknown[] }[])[0]?.invites)).toEqual([]);
     const back = await json(port, "/v1/sync", { token: String(rejoined.payload.access_token) });
     expect(back.status).toBe(200);
     expect(back.payload.teams).toHaveLength(1);

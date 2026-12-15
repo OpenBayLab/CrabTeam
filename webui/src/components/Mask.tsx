@@ -35,7 +35,7 @@ export function Mask({
     };
   }, [open, mounted]);
   return (
-    <div id={id} className={`mask${on ? " on" : ""}`} hidden={!mounted}>
+    <div id={id} className={`mask${on ? " on" : ""}`} hidden={!mounted} inert={!open}>
       <button type="button" className="mask-hit" aria-label={label} onClick={onBackdrop} />
       {children}
     </div>

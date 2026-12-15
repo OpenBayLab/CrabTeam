@@ -22,11 +22,13 @@ export function DownloadButton({
   const spin = useDelayed(busy);
   const action = done ? t("common.downloaded") : t("common.download");
   const icon = done ? "check" : spin ? "circle-notch spin" : "download-simple";
+  const ariaLabel = label ? t("common.actionOf", { action, name: label }) : action;
   return (
     <button
       className={`${className}${done ? " did" : ""}`}
       type="button"
-      aria-label={label ? t("common.actionOf", { action, name: label }) : action}
+      aria-label={ariaLabel}
+      data-tip={iconOnly ? ariaLabel : undefined}
       aria-busy={busy || undefined}
       disabled={busy}
       onClick={(ev) => {
