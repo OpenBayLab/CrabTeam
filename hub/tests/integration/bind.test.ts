@@ -37,6 +37,7 @@ describe("bind", () => {
     const adminHtml = await adminPage.text();
     expect(adminHtml).toContain("管理员");
     expect(adminHtml).toContain("/ui/bind");
+    expect(adminHtml).toContain("~/.crabteam-client/");
     expect(adminHtml).toContain("crabteam-default-hub");
     const bound = await postBind(started.port, code);
     expect(bound.status).toBe(200);
@@ -48,6 +49,7 @@ describe("bind", () => {
       refresh_token: string;
       user: { user_id: string; display_name: string; is_admin: boolean };
     };
+    expect(body).not.toHaveProperty("team_id");
     const sync = await fetch(`http://127.0.0.1:${started.port}/v1/sync`, {
       headers: { authorization: `Bearer ${body.access_token}` },
     });
@@ -56,6 +58,7 @@ describe("bind", () => {
       hub: { hub_id: started.config.hub_id, name: "crabteam-default-hub", public_url: "http://127.0.0.1:18101", mode: "edge" },
       user: { user_id: body.user.user_id, display_name: "管理员", is_admin: true },
       teams: [],
+      projects: [],
     });
     const again = await postBind(started.port, code);
     expect(again.status).toBe(409);

@@ -5,14 +5,14 @@ import { parse } from "yaml";
 import type { EventModule } from "../event/index.js";
 import { delivers, wakeItemOf } from "../message/index.js";
 import type { MessageModule } from "../message/index.js";
-import type { ProjectModule } from "../project/index.js";
+import type { PlanningModule } from "../planning/index.js";
 import { Errors } from "../shared/errors.js";
-import { requestJsonLine } from "../shared/jsonline.js";
+import { requestJsonLine } from "../../../shared/jsonline.js";
 import type { ChatMessage, Conversation } from "../shared/schemas/index.js";
-import { memberManagerDm, selfAvatarConversation, type Actor } from "../team/index.js";
+import { memberManagerDm, selfAvatarConversation, type Actor } from "../project/index.js";
 import { isSandboxTool, type Sandbox } from "../sandbox/index.js";
 import type { Store } from "../store/index.js";
-import type { TeamModule } from "../team/index.js";
+import type { ProjectModule } from "../project/index.js";
 
 export interface Permissions {
   callers: Record<string, string[]>;
@@ -175,10 +175,10 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 export function createAgentLink(store: Store, deps: {
-  team: TeamModule;
+  project: ProjectModule;
   event: EventModule;
   message: MessageModule;
-  project: ProjectModule;
+  planning: PlanningModule;
   now?: () => number;
   callTimeoutMs?: number;
   callAgent?: (command: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -268,40 +268,40 @@ export function createAgentLink(store: Store, deps: {
     if (cmd === "online.snapshot") {
       return { online: deps.event.listOnline() };
     }
-    if (cmd === "context.team") {
-      const teamId = String(command.team_id ?? "");
-      const team = await deps.team.getTeam(teamId);
-      if (!team) throw new Error("没有这个 team");
-      const conversations = (await deps.team.listConversations(teamId)).map((item) => ({
+    if (cmd === "context.project") {
+      const projectId = String(command.project_id ?? "");
+      const project = await deps.project.getProject(projectId);
+      if (!project) throw new Error("项目不存在");
+      const conversations = (await deps.project.listConversations(projectId)).map((item) => ({
         conversation_id: item.conversation_id,
         type: item.type,
         participants: item.participants,
       }));
-      const members = team.members.map((item) => ({
+      const members = project.members.map((item) => ({
         user_id: item.user_id,
         display_name: item.display_name,
         avatar_enabled: item.avatar_enabled,
         online: deps.event.isOnline(item.user_id),
       }));
       return {
-        team_id: team.team_id,
-        name: team.name,
-        owner_id: team.owner_id,
-        utc_offset: team.utc_offset,
-        language: team.language ?? "en",
+        project_id: project.project_id,
+        name: project.name,
+        owner_id: project.owner_id,
+        utc_offset: project.utc_offset,
+        language: project.language ?? "en",
         conversations,
         members,
       };
     }
     if (cmd === "manager.pending") {
-      const teamId = String(command.team_id ?? "");
-      const team = await deps.team.getTeam(teamId);
-      if (!team) throw new Error("没有这个 team");
+      const projectId = String(command.project_id ?? "");
+      const project = await deps.project.getProject(projectId);
+      if (!project) throw new Error("项目不存在");
       const [messages, delivery, conversations, todoBriefs] = await Promise.all([
-        deps.message.pending(teamId),
-        deps.message.delivery(teamId),
-        deps.team.listConversations(teamId),
-        deps.project.pendingBriefs(teamId, team.owner_id),
+        deps.message.pending(projectId),
+        deps.message.delivery(projectId),
+        deps.project.listConversations(projectId),
+        deps.planning.pendingBriefs(projectId, project.owner_id),
       ]);
       const types = new Map(conversations.map((item) => [item.conversation_id, item.type]));
       const at = now();
@@ -312,16 +312,16 @@ export function createAgentLink(store: Store, deps: {
       };
     }
     if (cmd === "manager.ack") {
-      const teamId = String(command.team_id ?? "");
-      const team = await deps.team.getTeam(teamId);
-      if (!team) throw new Error("没有这个 team");
+      const projectId = String(command.project_id ?? "");
+      const project = await deps.project.getProject(projectId);
+      if (!project) throw new Error("项目不存在");
       const delivered = asRecord(command.delivered);
       const next: Record<string, number> = {};
       for (const [key, value] of Object.entries(delivered)) {
         if (typeof value === "number" && Number.isInteger(value) && value >= 0) next[key] = value;
       }
       const last = command.last_time_wake_at;
-      await deps.message.ack(teamId, {
+      await deps.message.ack(projectId, {
         delivered: next,
         last_time_wake_at: typeof last === "number" || last === null ? last : undefined,
       });
@@ -330,19 +330,19 @@ export function createAgentLink(store: Store, deps: {
       for (const [key, value] of Object.entries(rawBriefs)) {
         if (typeof value === "number" && Number.isInteger(value) && value > 0) briefs[key] = value;
       }
-      if (Object.keys(briefs).length) await deps.project.ackBriefs(teamId, team.owner_id, briefs);
+      if (Object.keys(briefs).length) await deps.planning.ackBriefs(projectId, project.owner_id, briefs);
       return { ok: true };
     }
     if (cmd === "avatar.pending") {
-      const teamId = String(command.team_id ?? "");
+      const projectId = String(command.project_id ?? "");
       const ownerId = String(command.owner_id ?? "");
-      const team = await deps.team.getTeam(teamId);
-      if (!team) throw new Error("没有这个 team");
-      const member = team.members.find((item) => item.user_id === ownerId && !item.is_admin);
+      const project = await deps.project.getProject(projectId);
+      if (!project) throw new Error("项目不存在");
+      const member = project.members.find((item) => item.user_id === ownerId && !item.is_admin);
       if (!member) return { todo_briefs: [], self_conversation_id: "", manager_dm_id: "" };
       const [todoBriefs, conversations] = await Promise.all([
-        deps.project.pendingBriefs(teamId, ownerId),
-        deps.team.listConversations(teamId),
+        deps.planning.pendingBriefs(projectId, ownerId),
+        deps.project.listConversations(projectId),
       ]);
       return {
         todo_briefs: todoBriefs,
@@ -351,67 +351,73 @@ export function createAgentLink(store: Store, deps: {
       };
     }
     if (cmd === "avatar.ack") {
-      const teamId = String(command.team_id ?? "");
+      const projectId = String(command.project_id ?? "");
       const ownerId = String(command.owner_id ?? "");
-      const team = await deps.team.getTeam(teamId);
-      if (!team) throw new Error("没有这个 team");
+      const project = await deps.project.getProject(projectId);
+      if (!project) throw new Error("项目不存在");
       const rawBriefs = asRecord(command.briefs);
       const briefs: Record<string, number> = {};
       for (const [key, value] of Object.entries(rawBriefs)) {
         if (typeof value === "number" && Number.isInteger(value) && value > 0) briefs[key] = value;
       }
-      if (Object.keys(briefs).length) await deps.project.ackBriefs(teamId, ownerId, briefs);
+      if (Object.keys(briefs).length) await deps.planning.ackBriefs(projectId, ownerId, briefs);
       return { ok: true };
     }
     if (cmd === "agent.status") {
       const ownerId = String(command.owner_id ?? "");
       if (!ownerId) throw new Error("缺少 owner_id");
       const nextWake = command.next_wake_at;
-      const teamId = String(command.team_id ?? "");
-      const team = await deps.team.getTeam(teamId);
+      const projectId = String(command.project_id ?? "");
+      const project = await deps.project.getProject(projectId);
       const agentType = String(command.agent_type ?? "") === "manager" ? "manager" : "avatar";
-      await deps.team.reportAgentStatus({
-        team_id: teamId,
+      if (!project || (agentType === "manager" ? project.owner_id !== ownerId : !project.members.some(m => m.user_id === ownerId && !m.is_admin))) {
+        return { ok: false, error: "Agent 身份无效" };
+      }
+      const p = asRecord(command.progress);
+      await deps.project.reportAgentStatus({
+        progress: typeof p.started_ms === "number" && typeof p.step === "number" && typeof p.action === "string"
+          ? { started_ms: p.started_ms, step: p.step, action: p.action } : undefined,
+        project_id: projectId,
         agent_type: agentType,
         owner_id: ownerId,
         status: String(command.status ?? ""),
         error: typeof command.error === "string" ? command.error : undefined,
-        next_wake_at: team && typeof nextWake === "number" ? formatLocal(nextWake, team.utc_offset) : null,
+        next_wake_at: project && typeof nextWake === "number" ? formatLocal(nextWake, project.utc_offset) : null,
       });
       return { ok: true };
     }
     if (cmd === "project.get") {
-      const view = await deps.project.view(String(command.team_id ?? ""));
+      const view = await deps.planning.view(String(command.project_id ?? ""));
       return { ...view } as Record<string, unknown>;
     }
     if (cmd === "tool.call") {
-      const teamId = String(command.team_id ?? "");
-      const team = await deps.team.getTeam(teamId);
-      if (!team) return { ok: false, error: "没有这个 team" };
+      const projectId = String(command.project_id ?? "");
+      const project = await deps.project.getProject(projectId);
+      if (!project) return { ok: false, error: "项目不存在" };
       const ownerId = String(command.owner_id ?? "");
-      const member = team.members.find((item) => item.user_id === ownerId);
-      if (!member) return { ok: false, error: "owner 不属于该 team" };
+      const member = project.members.find((item) => item.user_id === ownerId);
+      if (!member) return { ok: false, error: "owner 不属于该 project" };
       const tool = String(command.tool ?? "");
       const caller = String(command.caller ?? "");
       if (caller === "manager") {
-        if (team.owner_id !== ownerId) return { ok: false, error: "不是该 team 管理员" };
-        if (!team.manager_enabled) return { ok: false, error: "manager 未启用" };
+        if (project.owner_id !== ownerId) return { ok: false, error: "不是该项目管理员" };
+        if (!project.manager_enabled) return { ok: false, error: "manager 未启用" };
       } else if (caller === "avatar" && !member.avatar_enabled) {
         return { ok: false, error: "avatar 未启用" };
       }
       const rawArgs = asRecord(command.args);
-      if (typeof rawArgs.team_id === "string" && rawArgs.team_id && rawArgs.team_id !== teamId) {
-        return { ok: false, error: "team_id 不匹配" };
+      if (typeof rawArgs.project_id === "string" && rawArgs.project_id && rawArgs.project_id !== projectId) {
+        return { ok: false, error: "project_id 不匹配" };
       }
-      if (typeof rawArgs.conversation_id === "string" && rawArgs.conversation_id && !rawArgs.conversation_id.startsWith(`${teamId}.`)) {
-        return { ok: false, error: "会话不属于该 team" };
+      if (typeof rawArgs.conversation_id === "string" && rawArgs.conversation_id && !rawArgs.conversation_id.startsWith(`${projectId}.`)) {
+        return { ok: false, error: "会话不属于该项目" };
       }
-      const args = { ...rawArgs, team_id: teamId };
+      const args = { ...rawArgs, project_id: projectId };
       const checked = gate(await permissions(), caller, tool, args);
       if (!checked.ok) return checked;
       if (isSandboxTool(tool)) {
         if (!deps.sandbox) return { ok: false, error: "沙箱不可用" };
-        const outcome = await deps.sandbox.runTool(teamId, tool, args);
+        const outcome = await deps.sandbox.runTool(projectId, tool, args);
         return outcome.ok ? { ok: true, result: outcome.result } : { ok: false, error: outcome.error ?? "沙箱执行失败" };
       }
       return relay({ caller, owner_id: ownerId, tool, args });
@@ -419,10 +425,10 @@ export function createAgentLink(store: Store, deps: {
     throw new Error("未知命令");
   }
 
-  async function notifyManagerSetup(teamId: string, ownerId: string): Promise<void> {
+  async function notifyManagerSetup(projectId: string, ownerId: string): Promise<void> {
     await callAgent({
       cmd: "ensure_agent",
-      team_id: teamId,
+      project_id: projectId,
       owner_id: ownerId,
       type: "manager",
       source: "setup",
@@ -430,11 +436,11 @@ export function createAgentLink(store: Store, deps: {
     });
   }
 
-  async function notifyEnsureAvatar(teamId: string, ownerId: string): Promise<void> {
-    const conv = selfAvatarConversation(await deps.team.listConversations(teamId), ownerId);
+  async function notifyEnsureAvatar(projectId: string, ownerId: string): Promise<void> {
+    const conv = selfAvatarConversation(await deps.project.listConversations(projectId), ownerId);
     await notify({
       cmd: "ensure_agent",
-      team_id: teamId,
+      project_id: projectId,
       owner_id: ownerId,
       type: "avatar",
       source: "setup",
@@ -443,26 +449,31 @@ export function createAgentLink(store: Store, deps: {
     });
   }
 
-  async function notifyRemoveAgent(teamId: string, ownerId?: string): Promise<void> {
-    await notify({ cmd: "remove_agent", team_id: teamId, ...(ownerId ? { owner_id: ownerId } : {}) });
+  async function notifyRemoveAgent(projectId: string, ownerId?: string): Promise<void> {
+    for (const call of calls.values()) {
+      if (call.args.project_id === projectId && (!ownerId || call.owner_id === ownerId)) {
+        call.resolve({ ok: false, error: "项目访问已结束" });
+      }
+    }
+    await notify({ cmd: "remove_agent", project_id: projectId, ...(ownerId ? { owner_id: ownerId } : {}) });
   }
 
   async function notifyOnline(userId: string, online: boolean): Promise<void> {
     await notify({ cmd: "owner_online", owner_id: userId, online });
   }
 
-  async function notifyEnabled(teamId: string, ownerId: string, type: "manager" | "avatar", enabled: boolean): Promise<void> {
-    await notify({ cmd: "set_enabled", team_id: teamId, owner_id: ownerId, type, enabled });
+  async function notifyEnabled(projectId: string, ownerId: string, type: "manager" | "avatar", enabled: boolean): Promise<void> {
+    await notify({ cmd: "set_enabled", project_id: projectId, owner_id: ownerId, type, enabled });
   }
 
-  async function notifyProjectChanged(teamId: string): Promise<void> {
-    await notify({ cmd: "project_changed", team_id: teamId });
+  async function notifyProjectChanged(projectId: string): Promise<void> {
+    await notify({ cmd: "project_changed", project_id: projectId });
   }
 
-  async function notifyTest(teamId: string, ownerId: string, type: "manager" | "avatar", conversationId = ""): Promise<Record<string, unknown>> {
+  async function notifyTest(projectId: string, ownerId: string, type: "manager" | "avatar", conversationId = ""): Promise<Record<string, unknown>> {
     return callAgent({
       cmd: "wake_test",
-      team_id: teamId,
+      project_id: projectId,
       owner_id: ownerId,
       agent_type: type,
       ...(conversationId ? { conversation_id: conversationId } : {}),
@@ -472,17 +483,17 @@ export function createAgentLink(store: Store, deps: {
   async function notifyAppended(conv: Conversation, message: ChatMessage): Promise<void> {
     if (delivers(conv, message)) {
       if (ready) {
-        const team = await deps.team.getTeam(conv.team_id);
-        if (team?.manager_enabled && deps.event.isOnline(team.owner_id) && deps.team.getManagerStatus(conv.team_id) === "idle") {
-          await deps.team.reportAgentStatus({
-            team_id: conv.team_id,
+        const project = await deps.project.getProject(conv.project_id);
+        if (project?.manager_enabled && deps.event.isOnline(project.owner_id) && deps.project.getManagerStatus(conv.project_id) === "idle") {
+          await deps.project.reportAgentStatus({
+            project_id: conv.project_id,
             agent_type: "manager",
-            owner_id: team.owner_id,
+            owner_id: project.owner_id,
             status: "queued",
           });
         }
       }
-      await notify({ cmd: "wake_message", team_id: conv.team_id, agent_type: "manager" });
+      await notify({ cmd: "wake_message", project_id: conv.project_id, agent_type: "manager" });
     }
     const ownerId = conv.type === "avatar_dm" || conv.type === "manager_avatar"
       ? conv.participants.find((item) => item.kind === "avatar")?.member_id ?? null
@@ -494,11 +505,11 @@ export function createAgentLink(store: Store, deps: {
     const fromOwner = sender.kind === "member" && sender.member_id === ownerId;
     if (!fromOwner && !deps.event.isOnline(ownerId)) return;
     if (ready) {
-      const team = await deps.team.getTeam(conv.team_id);
-      const member = team?.members.find((item) => item.user_id === ownerId);
-      if (member?.avatar_enabled && deps.event.isOnline(ownerId) && deps.team.getAvatarStatus(conv.team_id, ownerId) === "idle") {
-        await deps.team.reportAgentStatus({
-          team_id: conv.team_id,
+      const project = await deps.project.getProject(conv.project_id);
+      const member = project?.members.find((item) => item.user_id === ownerId);
+      if (member?.avatar_enabled && deps.event.isOnline(ownerId) && deps.project.getAvatarStatus(conv.project_id, ownerId) === "idle") {
+        await deps.project.reportAgentStatus({
+          project_id: conv.project_id,
           agent_type: "avatar",
           owner_id: ownerId,
           status: "queued",
@@ -507,7 +518,7 @@ export function createAgentLink(store: Store, deps: {
     }
     await notify({
       cmd: "wake_message",
-      team_id: conv.team_id,
+      project_id: conv.project_id,
       owner_id: ownerId,
       agent_type: "avatar",
       item: wakeItemOf(message, conv.type, now()),

@@ -1,3 +1,4 @@
+import { Choice } from "./Choice";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { downloadUrl, fileUrl } from "../api";
 import {
@@ -13,7 +14,7 @@ import {
   sizeText,
 } from "../derive";
 import { useI18n, type TranslateFn } from "../i18n";
-import type { AnswerItem, Conversation, HubInfo, Message, PlanDoc, Question, Team } from "../types";
+import type { AnswerItem, Conversation, HubInfo, Message, PlanDoc, Question, Project } from "../types";
 import { ActIcon, useBusy, Wait } from "../wait";
 import { DownloadButton } from "./DownloadButton";
 import { Logo } from "./Logo";
@@ -31,20 +32,11 @@ function ready(questions: Question[], picks: Picks, others: Others): boolean {
   });
 }
 
-function togglePick(questions: Question[], picks: Picks, qid: string, index: number, asOther: boolean): Picks {
-  const question = questions.find((item) => item.id === qid);
-  if (!question) return picks;
-  const cur = picks[qid] || [];
-  let next = cur;
-  if (asOther) {
-    if (cur.includes(-1)) return picks;
-    next = question.multi ? cur.concat(-1) : [-1];
-  } else if (!question.multi) {
-    next = [index];
-  } else {
-    next = cur.includes(index) ? cur.filter((item) => item !== index) : cur.concat(index);
-  }
-  return { ...picks, [qid]: next };
+function selectOption(picks: Picks, question: Question, index: number, checked: boolean): Picks {
+  const current = picks[question.id] ?? [];
+  if (current.includes(index) === checked) return picks;
+  const next = checked ? (question.multi ? [...current, index] : [index]) : current.filter(item => item !== index);
+  return { ...picks, [question.id]: next };
 }
 
 function when(iso: string | undefined, t: TranslateFn): string {
@@ -61,9 +53,9 @@ function BusyGo({ icon, text, label, onClick }: { icon: string; text: string; la
 }
 
 export function Feed({
-  teams,
+  projects,
   hubs,
-  team,
+  project,
   conv,
   messages,
   stick,
@@ -80,9 +72,9 @@ export function Feed({
   onRetry,
   onError,
 }: {
-  teams: Team[];
+  projects: Project[];
   hubs: HubInfo[];
-  team: Team | null;
+  project: Project | null;
   conv: Conversation | null;
   messages: Message[];
   stick: boolean;
@@ -157,18 +149,19 @@ export function Feed({
       return () => cancelAnimationFrame(id);
     }
     if (stick) el.scrollTop = el.scrollHeight;
-  }, [messages, stick, conv?.conversation_id, jump, waiting, planLoaded]);
+  }, [messages, stick, conv?.conversationKey, jump, waiting, planLoaded]);
 
   let day = "";
   let body: ReactNode;
   if (waiting) body = <Wait on />;
-  else if (!teams.length) body = <div className="empty empty-brand"><Logo size={64} /><span>{t("feed.noTeams")}</span></div>;
-  else if (!team || !conv) body = <p className="empty">{t("feed.pickConv")}</p>;
+  else if (!projects.length) body = <div className="empty empty-brand"><Logo size={64} /><span>{t("feed.noTeams")}</span></div>;
+  else if (!project || !conv) body = <p className="empty">{t("feed.pickConv")}</p>;
   else if (!messages.length) body = <p className="empty">{t("feed.noMessages")}</p>;
   else {
-    const currentTeam = team;
+    const currentProject = project;
     const currentConv = conv;
     body = messages.map((msg) => {
+      const cardKey = `${currentConv.conversationKey}:${msg.message_id ?? msg.seq}`;
       const sender = msg.sender || {};
       const label = dayLabel(msg.created_at, t);
       const head = label && label !== day ? (day = label, <div className="day" role="separator" aria-label={label}><span>{label}</span></div>) : null;
@@ -182,11 +175,11 @@ export function Feed({
           </Fragment>
         );
       }
-      const mine = (sender.kind === "member" || sender.kind === "avatar") && sender.member_id === currentTeam.self_user_id;
-      const name = sender.kind === "member" && mine ? t("common.me") : senderName(currentTeam, sender, t);
+      const mine = (sender.kind === "member" || sender.kind === "avatar") && sender.member_id === currentProject.self_user_id;
+      const name = sender.kind === "member" && mine ? t("common.me") : senderName(currentProject, sender, t);
       const clickable = currentConv.type === "group" && sender.kind !== "system" && !mine;
       const ai = sender.kind === "manager" || sender.kind === "avatar";
-      const onRight = isRightSideMsg(currentTeam, currentConv, sender, hubs);
+      const onRight = isRightSideMsg(currentProject, currentConv, sender, hubs);
       const dmTip = clickable ? t("settings.dmOf", { name }) : "";
       const whoNode = (
         <>
@@ -215,29 +208,24 @@ export function Feed({
                 {onRight ? <><time>{clock(msg.created_at)}</time>{whoNode}</> : <>{whoNode}<time>{clock(msg.created_at)}</time></>}
               </div>
               <Body
-                team={currentTeam}
+                project={currentProject}
                 conv={currentConv}
                 msg={msg}
                 messages={messages}
                 plan={plan}
-                picks={picks[msg.message_id || ""] || {}}
-                others={others[msg.message_id || ""] || {}}
-                onPick={(qid, index, asOther) => {
-                  const key = msg.message_id || "";
-                  setPicks((prev) => ({ ...prev, [key]: togglePick(msg.payload?.questions || [], prev[key] || {}, qid, index, asOther) }));
+                picks={picks[cardKey] || {}}
+                others={others[cardKey] || {}}
+                onPick={(question, index, checked) => {
+                  setPicks(prev => ({ ...prev, [cardKey]: selectOption(prev[cardKey] ?? {}, question, index, checked) }));
                 }}
                 onOther={(qid, value) => {
-                  const key = msg.message_id || "";
-                  setOthers((prev) => ({ ...prev, [key]: { ...(prev[key] || {}), [qid]: value } }));
-                  if (value.trim()) {
-                    setPicks((prev) => ({ ...prev, [key]: togglePick(msg.payload?.questions || [], prev[key] || {}, qid, -1, true) }));
-                  }
+                  setOthers(prev => ({ ...prev, [cardKey]: { ...prev[cardKey], [qid]: value } }));
                 }}
                 onAnswer={onAnswer}
                 onPlan={onPlan}
                 onConfirm={onConfirm}
                 planLoaded={planLoaded}
-                admin={!!currentTeam && isAdmin(currentTeam, hubs)}
+                admin={!!currentProject && isAdmin(currentProject, hubs)}
                 onAgent={onAgent}
                 onRetry={onRetry}
                 onError={onError}
@@ -259,7 +247,7 @@ export function Feed({
 }
 
 function Body({
-  team,
+  project,
   conv,
   msg,
   messages,
@@ -279,7 +267,7 @@ function Body({
   locale,
   t,
 }: {
-  team: Team;
+  project: Project;
   conv: Conversation;
   msg: Message;
   messages: Message[];
@@ -288,7 +276,7 @@ function Body({
   admin: boolean;
   picks: Picks;
   others: Others;
-  onPick: (qid: string, index: number, asOther: boolean) => void;
+  onPick: (question: Question, index: number, checked: boolean) => void;
   onOther: (qid: string, value: string) => void;
   onAnswer: (cardId: string, answers: AnswerItem[]) => Promise<void>;
   onPlan: (version: number) => void;
@@ -319,7 +307,7 @@ function Body({
   }
   if (msg.kind === "answer" && payload) return <AnswerBubble msg={msg} messages={messages} t={t} />;
   if (msg.kind === "agent_setup" || msg.kind === "agent_error") {
-    return <AgentCard team={team} conv={conv} msg={msg} onAgent={onAgent} onRetry={onRetry} t={t} />;
+    return <AgentCard project={project} conv={conv} msg={msg} onAgent={onAgent} onRetry={onRetry} t={t} />;
   }
   if (msg.kind === "plan_confirm" && payload) {
     const version = Number(payload.version) || 0;
@@ -354,11 +342,11 @@ function Body({
   }
   return (
     <>
-      <div className="txt"><Markdown text={msg.text || ""} team={team} /></div>
+      <div className="txt"><Markdown text={msg.text || ""} project={project} /></div>
       {(msg.files || []).map((file) => (
         <div className="file" key={file.file_id}>
           <div className="file-b"><b>{file.name}</b><small>{sizeText(file.size)}</small></div>
-          <DownloadButton className="act line" label={file.name} onError={onError} onDownload={() => downloadUrl(fileUrl(team.team_id, file.file_id), file.name)} />
+          <DownloadButton className="act line" label={file.name} onError={onError} onDownload={() => downloadUrl(fileUrl(project.projectKey, file.file_id), file.name)} />
         </div>
       ))}
     </>
@@ -366,35 +354,35 @@ function Body({
 }
 
 function AgentCard({
-  team,
+  project,
   conv,
   msg,
   onAgent,
   onRetry,
   t,
 }: {
-  team: Team;
+  project: Project;
   conv: Conversation;
   msg: Message;
   onAgent: () => void;
   onRetry: (messageId: string) => Promise<unknown>;
   t: TranslateFn;
 }) {
-  const teamName = team.name || team.team_id;
+  const projectName = project.name || project.project_id;
   const stamp = when(msg.created_at, t);
-  const target = `${teamName}${stamp ? ` · ${stamp}` : ""}`;
-  const avatar = isSelfAvatar(team, conv);
+  const target = `${projectName}${stamp ? ` · ${stamp}` : ""}`;
+  const avatar = isSelfAvatar(project, conv);
   if (msg.kind === "agent_setup") {
     const done = avatar
-      ? !!(team.avatar?.enabled && team.avatar.dir?.trim())
-      : !!(team.manager?.enabled && team.manager.dir?.trim());
+      ? !!(project.avatar?.enabled && project.avatar.dir?.trim())
+      : !!(project.manager?.enabled && project.manager.dir?.trim());
     const who = avatar ? "avatar" : "manager";
     const btnText = done ? t("feed.openSettings") : t("feed.goSettings");
     return (
-      <div className="qcard" role="group" aria-label={t("feed.setupAgentCardLabel", { who, team: teamName })}>
+      <div className="qcard" role="group" aria-label={t("feed.setupAgentCardLabel", { who, project: projectName })}>
         <div className="card-h"><i className="ph ph-sliders-horizontal" aria-hidden="true" />{t("feed.setupAgentHeading", { who })}</div>
         <div className="card-b">
-          <div className="pl-name">{avatar ? t("feed.avatarConvCreated") : t("feed.teamCreated", { name: team.name || "" })}</div>
+          <div className="pl-name">{avatar ? t("feed.avatarConvCreated") : t("feed.projectCreated", { name: project.name || "" })}</div>
           <p className="pl-note">{t("feed.setupAgentNote", { who })}</p>
         </div>
         <div className="card-f">
@@ -408,10 +396,10 @@ function AgentCard({
   const retried = !!msg.payload?.retried;
   const goText = t("feed.goSettings");
   return (
-    <div className="qcard warn" role="group" aria-label={t("feed.managerErrorLabel", { team: teamName })}>
+    <div className="qcard warn" role="group" aria-label={t("feed.managerErrorLabel", { project: projectName })}>
       <div className="card-h"><i className="ph ph-warning-circle" aria-hidden="true" />{t("feed.managerErrorHeading")}</div>
       <div className="card-b">
-        <div className="pl-name">{team.name || ""}</div>
+        <div className="pl-name">{project.name || ""}</div>
         <p className="pl-note">{msg.payload?.reason || t("feed.wakeFailed")}</p>
         {msg.payload?.wake ? <div><div className="wake-k">{t("feed.wakePayload")}</div><div className="wake">{msg.payload.wake}</div></div> : null}
       </div>
@@ -445,7 +433,7 @@ function QuestionCard({
   messages: Message[];
   picks: Picks;
   others: Others;
-  onPick: (qid: string, index: number, asOther: boolean) => void;
+  onPick: (question: Question, index: number, checked: boolean) => void;
   onOther: (qid: string, value: string) => void;
   onAnswer: (cardId: string, answers: AnswerItem[]) => Promise<void>;
   onError: (err: unknown) => void;
@@ -477,7 +465,7 @@ function QuestionCard({
   }
   const canSend = ready(questions, picks, others) && !!msg.message_id;
   function submit() {
-    if (!msg.message_id || sending || !canSend) return;
+    if (locked || !msg.message_id || sending || !canSend) return;
     const answers = questions.map((question) => {
       const picked = picks[question.id] || [];
       const selected = picked.filter((index) => index >= 0).map((index) => (question.options || [])[index]).filter((item): item is string => !!item);
@@ -493,45 +481,39 @@ function QuestionCard({
       <div className="card-b">
         {questions.map((question) => {
           const sel = picks[question.id] || [];
-          const multi = question.multi ? " multi" : "";
           const qtext = question.q || question.id;
           const group = `${msg.message_id}:${question.id}`;
+          const choice = (index: number, label: string) => (
+            <Choice
+              type={question.multi ? "checkbox" : "radio"}
+              name={group}
+              checked={sel.includes(index)}
+              onChange={ev => onPick(question, index, ev.currentTarget.checked)}
+              aria-label={`${qtext} · ${label}`}
+            />
+          );
           return (
             <fieldset className="qq" key={question.id} disabled={locked || sending}>
               <legend>{question.q || ""}{question.multi ? <small>{t("feed.multiSelect")}</small> : null}</legend>
               <div className="opts">
                 {(question.options || []).map((option, index) => (
-                  <label key={index} className={`opt${multi}${sel.includes(index) ? " on" : ""}`}>
-                    <input
-                      className="pick"
-                      type={question.multi ? "checkbox" : "radio"}
-                      name={group}
-                      checked={sel.includes(index)}
-                      onChange={() => onPick(question.id, index, false)}
-                      aria-label={`${qtext} · ${option}`}
-                    />
-                    <span className="rd" aria-hidden="true" />
-                    {option}
+                  <label key={index} className="opt">
+                    {choice(index, option)}
+                    <span>{option}</span>
                   </label>
                 ))}
-                <div className={`opt${multi}${sel.includes(-1) ? " on" : ""}`}>
-                  <label>
-                    <input
-                      className="pick"
-                      type={question.multi ? "checkbox" : "radio"}
-                      name={group}
-                      checked={sel.includes(-1)}
-                      onChange={() => onPick(question.id, -1, true)}
-                      aria-label={`${qtext} · ${t("feed.other")}`}
-                    />
-                    <span className="rd" aria-hidden="true" />
-                  </label>
+                <div className="opt">
+                  {choice(-1, t("feed.other"))}
                   <input
+                    type="text"
                     aria-label={`${qtext} · ${t("feed.otherContent")}`}
                     value={others[question.id] || ""}
                     placeholder={t("feed.otherPlaceholder")}
-                    onFocus={() => { if (!locked) onPick(question.id, -1, true); }}
-                    onChange={(ev) => onOther(question.id, ev.target.value)}
+                    onChange={ev => {
+                      const value = ev.currentTarget.value;
+                      onOther(question.id, value);
+                      if (value.trim() && !sel.includes(-1)) onPick(question, -1, true);
+                    }}
                   />
                 </div>
               </div>

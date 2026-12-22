@@ -24,6 +24,7 @@ const httpUrl = z.string().refine((value) => {
 }, "public_url 无效");
 
 export const HubConfigSchema = z.object({
+  hub_version: z.string().min(1),
   hub_id: z.string().min(1),
   name: nameSchema,
   mode: z.enum(["cloud", "edge"]),
@@ -43,6 +44,7 @@ export const AgentConfigSchema = z.object({
   llm_url: z.string().min(1),
   llm_key: z.string().min(1),
   llm_model: z.string().min(1),
+  llm_reasoning_effort: z.string().min(1).optional(),
   llm_concurrency: z.number().int().positive(),
   max_steps: z.number().int().positive(),
   backoff_base_seconds: z.number().int().positive().default(30),
@@ -59,7 +61,7 @@ export const UserSchema = z.object({
   user_id: z.string().min(1),
   display_name: nameSchema,
   is_admin: z.boolean(),
-  team_id: z.string().nullable(),
+  team_id: z.string().min(1).nullable(),
   created_at: ms,
 });
 
@@ -70,7 +72,7 @@ export const UsersFileSchema = z.object({
 export const TokenRecordSchema = z.object({
   sha256: z.string().min(1),
   user_id: z.string().min(1),
-  team_id: z.string().nullable(),
+  team_id: z.string().min(1).nullable(),
   kind: z.enum(["access", "refresh"]),
   expires_at: msOrNull,
   admin_epoch: z.number().int(),
@@ -85,7 +87,7 @@ export const CodeRecordSchema = z.object({
   invite_id: z.string().min(1).nullable(),
   sha256: z.string().min(1),
   kind: z.enum(["admin", "invite", "login"]),
-  team_id: z.string().nullable(),
+  team_id: z.string().min(1).nullable(),
   user_id: z.string().nullable(),
   display_name: nameSchema.nullable(),
   created_at: ms,
@@ -97,23 +99,42 @@ export const CodesFileSchema = z.object({
 });
 
 export const BindRequestSchema = z.object({
+  claimed_hubs: z.array(z.string()).default([]),
   code: z.string().trim().min(1),
 }).strict();
 
-export const JoinRequestSchema = BindRequestSchema;
+export const JoinRequestSchema = z.object({
+  code: z.string().trim().min(1),
+  joined_teams: z.array(z.object({ hub_id: z.string(), team_id: z.string() })).default([]),
+}).strict();
 
 export const RefreshRequestSchema = z.object({
   refresh_token: z.string().min(1),
 }).strict();
 
-export const TEAM_LANGUAGES = ["en", "zh-CN"] as const;
-export const TeamLanguageSchema = z.enum(TEAM_LANGUAGES);
-export type TeamLanguage = z.infer<typeof TeamLanguageSchema>;
+export const PROJECT_LANGUAGES = ["en", "zh-CN"] as const;
+export const ProjectLanguageSchema = z.enum(PROJECT_LANGUAGES);
+export type ProjectLanguage = z.infer<typeof ProjectLanguageSchema>;
 
-export const CreateTeamRequestSchema = z.object({
+export const TeamFileSchema = z.object({
+  team_id: z.string().min(1),
+  name: nameSchema,
+  owner_id: z.string().min(1),
+  members: z.array(z.object({ user_id: z.string().min(1), display_name: nameSchema, is_admin: z.boolean() })),
+});
+export type TeamFile = z.infer<typeof TeamFileSchema>;
+
+export const SelectionSchema = z.object({
+  member_ids: z.array(z.string().min(1)).default([]),
+  invite_ids: z.array(z.string().min(1)).default([]),
+}).strict();
+
+export const RenameRequestSchema = z.object({ name: nameSchema }).strict();
+
+export const CreateProjectRequestSchema = SelectionSchema.extend({
   name: z.string(),
   utc_offset: z.number().int().min(-11).max(12),
-  language: TeamLanguageSchema.optional(),
+  language: ProjectLanguageSchema.optional(),
 }).strict();
 
 export const InviteRequestSchema = z.object({
@@ -191,7 +212,7 @@ export const ParticipantSchema = z.object({
 
 export const ConversationSchema = z.object({
   conversation_id: z.string().min(1),
-  team_id: z.string().min(1),
+  project_id: z.string().min(1),
   type: z.enum(["group", "manager_dm", "member_dm", "avatar_dm", "manager_avatar"]),
   participants: z.array(ParticipantSchema),
   readonly_viewers: z.array(z.string()),
@@ -223,11 +244,11 @@ export const ConversationsFileSchema = z.object({
   conversations: z.array(ConversationSchema),
 });
 
-export const TEAM_DISCUSSING = "目标讨论中";
-export const TEAM_ACTIVE = "进行中";
-export const TEAM_ACCEPTING = "待验收";
+export const PROJECT_DISCUSSING = "目标讨论中";
+export const PROJECT_ACTIVE = "进行中";
+export const PROJECT_ACCEPTING = "待验收";
 
-export const TeamMemberSchema = z.object({
+export const ProjectMemberSchema = z.object({
   user_id: z.string().min(1),
   display_name: nameSchema,
   is_admin: z.boolean(),
@@ -239,15 +260,17 @@ export const FormerMemberSchema = z.object({
   display_name: nameSchema,
 });
 
-export const TeamFileSchema = z.object({
+export const ProjectFileSchema = z.object({
   team_id: z.string().min(1),
+  invite_ids: z.array(z.string().min(1)),
+  project_id: z.string().min(1),
   owner_id: z.string().min(1),
   name: nameSchema,
   utc_offset: z.number().int().min(-11).max(12),
-  language: TeamLanguageSchema.optional(),
-  status: z.enum([TEAM_DISCUSSING, TEAM_ACTIVE, TEAM_ACCEPTING]),
+  language: ProjectLanguageSchema.optional(),
+  status: z.enum([PROJECT_DISCUSSING, PROJECT_ACTIVE, PROJECT_ACCEPTING]),
   manager_enabled: z.boolean(),
-  members: z.array(TeamMemberSchema),
+  members: z.array(ProjectMemberSchema),
   former_members: z.array(FormerMemberSchema),
   created_at: ms,
 });
@@ -294,7 +317,7 @@ export const PlanBodySchema = z.object({
 
 export const DraftSchema = PlanBodySchema.extend({
   draft_id: z.string().min(1),
-  team_id: z.string().min(1),
+  project_id: z.string().min(1),
   version: z.number().int().positive(),
   status: z.literal("draft"),
   created_at: ms,
@@ -302,7 +325,7 @@ export const DraftSchema = PlanBodySchema.extend({
 
 export const PlanSchema = PlanBodySchema.extend({
   plan_id: z.string().min(1),
-  team_id: z.string().min(1),
+  project_id: z.string().min(1),
   version: z.number().int().positive(),
   status: z.literal("official"),
   confirmed_at: ms,
@@ -343,7 +366,7 @@ const MilestoneStateSchema = z.enum(["pending", "active", "done", "missed"]);
 
 export const ProgressSchema = z.object({
   table_id: z.string().min(1),
-  team_id: z.string().min(1),
+  project_id: z.string().min(1),
   version: z.number().int().positive(),
   plan_version: z.number().int().positive(),
   trigger: z.enum(["new_plan", "milestone_done", "milestone_missed"]),
@@ -479,8 +502,8 @@ export type Participant = z.infer<typeof ParticipantSchema>;
 export type Conversation = z.infer<typeof ConversationSchema>;
 export type ConversationsFile = z.infer<typeof ConversationsFileSchema>;
 export type ReadsFile = z.infer<typeof ReadsFileSchema>;
-export type TeamMember = z.infer<typeof TeamMemberSchema>;
-export type TeamFile = z.infer<typeof TeamFileSchema>;
+export type ProjectMember = z.infer<typeof ProjectMemberSchema>;
+export type ProjectFile = z.infer<typeof ProjectFileSchema>;
 export type FileRef = z.infer<typeof FileRefSchema>;
 export type FormalSource = z.infer<typeof FormalSourceSchema>;
 export type ChatMessage = z.infer<typeof MessageSchema>;

@@ -19,6 +19,7 @@ export type Participant = {
 };
 
 export type Conversation = {
+  conversationKey: string;
   conversation_id: string;
   type: string;
   participants?: Participant[];
@@ -30,7 +31,10 @@ export type Conversation = {
   closed?: boolean;
 };
 
+export type AgentProgress = { started_ms: number; step?: number; action?: string };
+
 export type AvatarState = {
+  progress?: AgentProgress;
   enabled?: boolean;
   dir?: string;
   status?: string;
@@ -47,11 +51,27 @@ export type HubInfo = {
   mode?: string;
 };
 
-export type TeamLanguage = "en" | "zh-CN";
+export type ProjectLanguage = "en" | "zh-CN";
 
-export type Team = {
+export type Directory = {
+  teamKey: string;
   team_id: string;
-  hub_id?: string;
+  name: string;
+  hub_id: string;
+  role: "admin" | "member";
+  self_user_id: string;
+  members: Member[];
+  invites?: PendingInvite[];
+};
+
+export type Project = {
+  projectKey: string;
+  teamKey: string;
+  team_id: string;
+  team_name: string;
+  max_upload_mb?: number;
+  project_id: string;
+  hub_id: string;
   hub_name?: string;
   name?: string;
   owner?: string;
@@ -61,7 +81,7 @@ export type Team = {
   self_user_id: string;
   display_name?: string;
   utc_offset: number;
-  language?: TeamLanguage;
+  language?: ProjectLanguage;
   members?: Member[];
   invites?: PendingInvite[];
   former_members?: Member[];
@@ -187,8 +207,8 @@ export type LocalBrief = {
   prompt: string;
 };
 
-export type ProjectView = {
-  team_id?: string;
+export type ProgressView = {
+  project_id?: string;
   name?: string;
   status?: string;
   plan: PlanDoc | null;
@@ -206,6 +226,7 @@ export type DriveEntry = {
   path: string;
   kind: "file" | "dir";
   size?: number | null;
+  preview?: string[];
   source?: DriveSource | null;
 };
 

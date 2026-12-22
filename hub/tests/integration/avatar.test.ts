@@ -41,13 +41,19 @@ describe("avatar", () => {
     const port = started.port;
     const bound = await json(port, "/v1/bind", { method: "POST", body: { code: (await started.auth.createAdmin("管理员")).code } });
     const adminToken = String(bound.payload.access_token);
-    const created = await json(port, "/v1/teams", { method: "POST", token: adminToken, body: { name: "发布", utc_offset: 8 } });
-    const teamId = String(created.payload.team_id);
+    const createdTeam = await json(port, "/v1/teams", { method: "POST", token: adminToken, body: { name: "研发组" } });
+    expect(createdTeam.status).toBe(200);
+    const teamId = String(createdTeam.payload.team_id);
+    const created = await json(port, `/v1/teams/${teamId}/projects`, { method: "POST", token: adminToken, body: { name: "发布", utc_offset: 8 } });
+    const projectId = String(created.payload.project_id);
     const invited = await json(port, `/v1/teams/${teamId}/invites`, {
       method: "POST",
       token: adminToken,
       body: { display_name: "B" },
     });
+    expect((await json(port, `/v1/projects/${projectId}/members`, {
+      method: "POST", token: adminToken, body: { invite_ids: [invited.payload.invite_id] },
+    })).status).toBe(200);
     const joined = await json(port, "/v1/join", { method: "POST", body: { code: codeOf(String(invited.payload.url)) } });
     const memberToken = String(joined.payload.access_token);
     const strangerInvite = await json(port, `/v1/teams/${teamId}/invites`, {
@@ -55,24 +61,27 @@ describe("avatar", () => {
       token: adminToken,
       body: { display_name: "C" },
     });
+    expect((await json(port, `/v1/projects/${projectId}/members`, {
+      method: "POST", token: adminToken, body: { invite_ids: [strangerInvite.payload.invite_id] },
+    })).status).toBe(200);
     const stranger = await json(port, "/v1/join", { method: "POST", body: { code: codeOf(String(strangerInvite.payload.url)) } });
     const strangerToken = String(stranger.payload.access_token);
     const ownerId = String((joined.payload.user as { user_id: string }).user_id);
 
-    const enabled = await json(port, `/v1/teams/${teamId}/agent`, {
+    const enabled = await json(port, `/v1/projects/${projectId}/agent`, {
       method: "PUT",
       token: memberToken,
       body: { enabled: true },
     });
     expect(enabled.payload).toMatchObject({ enabled: true, changed: true });
-    const again = await json(port, `/v1/teams/${teamId}/agent`, {
+    const again = await json(port, `/v1/projects/${projectId}/agent`, {
       method: "PUT",
       token: memberToken,
       body: { enabled: true },
     });
     expect(again.payload.changed).toBe(false);
 
-    const opened = await json(port, `/v1/teams/${teamId}/conversations`, {
+    const opened = await json(port, `/v1/projects/${projectId}/conversations`, {
       method: "POST",
       token: adminToken,
       body: { type: "manager_avatar", peer: ownerId },
@@ -90,8 +99,8 @@ describe("avatar", () => {
     expect(offline.payload.avatar_available).toBe(false);
 
     const ownerView = await json(port, "/v1/sync", { token: memberToken });
-    const ownerTeams = ownerView.payload.teams as { conversations: { conversation_id: string; readonly: boolean }[] }[];
-    const ownerConv = ownerTeams[0].conversations.find((item) => item.conversation_id === conversationId);
+    const ownerProjects = ownerView.payload.projects as { conversations: { conversation_id: string; readonly: boolean }[] }[];
+    const ownerConv = ownerProjects[0].conversations.find((item) => item.conversation_id === conversationId);
     expect(ownerConv?.readonly).toBe(true);
     const listed = await json(port, `/v1/conversations/${conversationId}/messages?since_seq=0`, { token: memberToken });
     expect((listed.payload.messages as { text: string }[]).map((item) => item.text)).toContain("avatar 不可用 · B离线");
@@ -117,7 +126,7 @@ describe("avatar", () => {
     const texts = (adminListed.payload.messages as { text: string }[]).map((item) => item.text);
     expect(texts).toContain("再问一次");
     expect(texts).toContain("写到一半");
-    const pending = await json(port, `/v1/teams/${teamId}/manager/pending`, { token: adminToken });
+    const pending = await json(port, `/v1/projects/${projectId}/manager/pending`, { token: adminToken });
     expect((pending.payload.messages as { text: string }[]).map((item) => item.text)).toContain("写到一半");
   });
 });

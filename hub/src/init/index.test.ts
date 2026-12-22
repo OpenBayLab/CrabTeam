@@ -12,6 +12,8 @@ describe("init parseAgentConfig", () => {
   it("支持从 AGENT_MAX_STEPS 解析正整数步数", () => {
     const config = parseAgentConfig({ ...baseInput, agent_max_steps: "100" });
     expect(config.max_steps).toBe(100);
+    expect(config.llm_reasoning_effort).toBeUndefined();
+    expect(parseAgentConfig({ ...baseInput, agent_max_steps: "100", llm_reasoning_effort: " high " }).llm_reasoning_effort).toBe("high");
     expect(config.llm_url).toBe("https://api.openai.com/v1");
     expect(parseAgentConfig({ ...baseInput, agent_max_steps: "160" }).max_steps).toBe(160);
   });

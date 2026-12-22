@@ -4,7 +4,7 @@ import { createLock, readJsonFile, writeJsonFile } from "../io.js";
 
 export interface AgentRow {
   agent_id: string;
-  team_id: string;
+  project_id: string;
   owner_id: string;
   type: "manager" | "avatar";
   enabled: boolean;
@@ -36,14 +36,14 @@ export function createRegistry(root: string) {
     async get(agentId: string): Promise<AgentRow | null> {
       return withLock(async () => (await load()).find((item) => item.agent_id === agentId) ?? null);
     },
-    async ensureAgent(teamId: string, ownerId: string, type: AgentRow["type"]): Promise<AgentRow> {
+    async ensureAgent(projectId: string, ownerId: string, type: AgentRow["type"]): Promise<AgentRow> {
       return withLock(async () => {
         const agents = await load();
-        const found = agents.find((item) => item.team_id === teamId && item.owner_id === ownerId);
+        const found = agents.find((item) => item.project_id === projectId && item.owner_id === ownerId);
         if (found) return found;
         const row: AgentRow = {
           agent_id: `ag_${randomBytes(8).toString("hex")}`,
-          team_id: teamId,
+          project_id: projectId,
           owner_id: ownerId,
           type,
           enabled: false,
@@ -53,10 +53,10 @@ export function createRegistry(root: string) {
         return row;
       });
     },
-    async setEnabled(teamId: string, ownerId: string, type: AgentRow["type"], enabled: boolean): Promise<AgentRow> {
+    async setEnabled(projectId: string, ownerId: string, type: AgentRow["type"], enabled: boolean): Promise<AgentRow> {
       return withLock(async () => {
         const agents = await load();
-        const found = agents.find((item) => item.team_id === teamId && item.owner_id === ownerId);
+        const found = agents.find((item) => item.project_id === projectId && item.owner_id === ownerId);
         if (found) {
           found.enabled = enabled;
           await save(agents);
@@ -64,7 +64,7 @@ export function createRegistry(root: string) {
         }
         const row: AgentRow = {
           agent_id: `ag_${randomBytes(8).toString("hex")}`,
-          team_id: teamId,
+          project_id: projectId,
           owner_id: ownerId,
           type,
           enabled,
@@ -74,24 +74,24 @@ export function createRegistry(root: string) {
         return row;
       });
     },
-    async ensureManager(teamId: string, ownerId: string): Promise<AgentRow> {
-      return this.ensureAgent(teamId, ownerId, "manager");
+    async ensureManager(projectId: string, ownerId: string): Promise<AgentRow> {
+      return this.ensureAgent(projectId, ownerId, "manager");
     },
-    async remove(teamId: string, ownerId: string): Promise<AgentRow | null> {
+    async remove(projectId: string, ownerId: string): Promise<AgentRow | null> {
       return withLock(async () => {
         const agents = await load();
-        const found = agents.find((item) => item.team_id === teamId && item.owner_id === ownerId) ?? null;
+        const found = agents.find((item) => item.project_id === projectId && item.owner_id === ownerId) ?? null;
         if (!found) return null;
         await save(agents.filter((item) => item.agent_id !== found.agent_id));
         return found;
       });
     },
-    async removeByTeam(teamId: string): Promise<AgentRow[]> {
+    async removeByProject(projectId: string): Promise<AgentRow[]> {
       return withLock(async () => {
         const agents = await load();
-        const gone = agents.filter((item) => item.team_id === teamId);
+        const gone = agents.filter((item) => item.project_id === projectId);
         if (!gone.length) return [];
-        await save(agents.filter((item) => item.team_id !== teamId));
+        await save(agents.filter((item) => item.project_id !== projectId));
         return gone;
       });
     },

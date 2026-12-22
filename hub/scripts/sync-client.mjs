@@ -1,7 +1,7 @@
 import { access, cp, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import vm from "node:vm";
+import { build } from "esbuild";
 
 const hubRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const clientDir = path.resolve(hubRoot, "../client");
@@ -13,7 +13,7 @@ if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version)) {
   process.exit(1);
 }
 
-const clientSrc = path.join(clientDir, "crabteam-client.js");
+const clientSrc = path.join(clientDir, "src/main.ts");
 const webuiSrc = path.join(clientDir, "webui.html");
 const skillSrc = path.join(clientDir, "SKILL.md");
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -99,16 +99,15 @@ async function publishText(dest, text) {
   }
 }
 
-const clientText = await readFile(clientSrc, "utf8");
-const marker = "/*__BUILTIN_SKILLS__*/ null";
-if (clientText.split(marker).length !== 2) {
-  console.error("crabteam-client.js 内置 skill 占位数量不对");
-  process.exit(1);
-}
-const skillsJson = JSON.stringify(await loadBuiltinSkills());
-// String.prototype.replace 会把字符串参数里的 $`/$'/$& 解析为替换占位符，SKILL.md 含正则 $ 时会破坏产物语法，必须传函数。
-const builtClient = clientText.replace(marker, () => skillsJson);
-new vm.Script(builtClient.replace(/^#!.*\n/, ""), { filename: clientName });
-await publishText(path.join(downloadDir, clientName), builtClient);
+const bundle = await build({
+  entryPoints: [clientSrc],
+  bundle: true,
+  platform: "node",
+  target: "node20",
+  format: "cjs",
+  define: { __BUILTIN_SKILLS__: JSON.stringify(await loadBuiltinSkills()) },
+  write: false,
+});
+await publishText(path.join(downloadDir, clientName), bundle.outputFiles[0].text);
 await publishFile(webuiSrc, path.join(downloadDir, webuiName));
 await publishText(path.join(downloadDir, "SKILL.md"), published);

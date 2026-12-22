@@ -17,6 +17,7 @@ export interface CloudLlmInput {
   llm_url?: string;
   llm_key?: string;
   llm_model?: string;
+  llm_reasoning_effort?: string;
   llm_concurrency?: string;
   agent_max_steps?: string;
 }
@@ -57,6 +58,7 @@ export function parseAgentConfig(input: CloudLlmInput): AgentConfig {
     llm_url: parseLlmUrl(input.llm_url),
     llm_key: input.llm_key.trim(),
     llm_model: input.llm_model.trim(),
+    llm_reasoning_effort: input.llm_reasoning_effort?.trim() || undefined,
     llm_concurrency: parseConcurrency(input.llm_concurrency),
     max_steps: parseMaxSteps(input.agent_max_steps),
   });
@@ -77,6 +79,7 @@ export async function pingModel(config: AgentConfig): Promise<void> {
     },
     body: JSON.stringify({
       model: config.llm_model,
+      reasoning_effort: config.llm_reasoning_effort,
       messages: [{ role: "user", content: "ping" }],
     }),
   });

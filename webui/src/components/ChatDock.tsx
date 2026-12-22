@@ -1,4 +1,4 @@
-import { useState, type CSSProperties, type RefObject } from "react";
+import { useEffect, useState, type CSSProperties, type RefObject } from "react";
 import {
   agentOn,
   clipText,
@@ -8,7 +8,6 @@ import {
   isAdmin,
   isSelfAvatar,
   msgPreview,
-  peerAgent,
   pendingCards,
   pickRowConv,
   rowIsAi,
@@ -16,21 +15,36 @@ import {
   rowLastMsg,
   rowTitle,
   rowUnread,
-  teamRows,
+  projectRows,
   type ConvRow,
 } from "../derive";
 import { useI18n } from "../i18n";
-import type { AnswerItem, Conversation, HubInfo, Message, PlanDoc, Team } from "../types";
+import type { AnswerItem, Conversation, HubInfo, Message, PlanDoc, Project } from "../types";
 import { Composer, type ComposerHandle } from "./Composer";
 import { Feed } from "./Feed";
 import { Header } from "./Header";
 import { PeerTabs } from "./PeerTabs";
 import { Rail } from "./Rail";
 
+function Elapsed({ start }: { start: number }) {
+  const { t } = useI18n();
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  const s = Math.max(0, Math.floor((now - start) / 1000));
+  const pad = (v: number) => String(v).padStart(2, "0");
+  return <span className="run-time" data-tip={t("agentBar.elapsed")}>
+    <i className="ph ph-clock" aria-hidden="true" />
+    <span role="timer" aria-label={t("agentBar.elapsed")}>{s >= 3600 ? Math.floor(s / 3600) + ":" : ""}{pad(Math.floor(s / 60) % 60)}:{pad(s % 60)}</span>
+  </span>;
+}
+
 export function ChatDock({
-  teams,
+  projects,
   hubs,
-  team,
+  project,
   conv,
   messages,
   messagesByConv,
@@ -59,9 +73,9 @@ export function ChatDock({
   onJump,
   onError,
 }: {
-  teams: Team[];
+  projects: Project[];
   hubs: HubInfo[];
-  team: Team | null;
+  project: Project | null;
   conv: Conversation | null;
   messages: Message[];
   messagesByConv: Record<string, Message[]>;
@@ -75,7 +89,7 @@ export function ChatDock({
   style?: CSSProperties;
   snapping?: boolean;
   onBackToList: () => void;
-  onOpenConv: (teamId: string, convId: string) => void;
+  onOpenConv: (projectId: string, convId: string) => void;
   onToggleRail: () => void;
   onCloseRail: () => void;
   onMembers: () => void;
@@ -85,7 +99,7 @@ export function ChatDock({
   onRetry: (messageId: string) => Promise<unknown>;
   onPeer: (kind: string, peer: string) => void;
   onAnswer: (cardId: string, seq: number, answers: AnswerItem[]) => Promise<void>;
-  onSend: (text: string, files: File[]) => Promise<void>;
+  onSend: (tid: string, cid: string, text: string, fileIds: string[]) => Promise<void>;
   onStick: (stick: boolean) => void;
   onJump: (seq: number) => void;
   onError: (err: unknown) => void;
@@ -93,35 +107,35 @@ export function ChatDock({
   const { t } = useI18n();
   const [roOpen, setRoOpen] = useState<Record<string, boolean>>({});
 
-  const inRoom = Boolean(team && conv && (team.conversations || []).some((c) => c.conversation_id === conv.conversation_id));
-  const selfAvatar = Boolean(team && conv && isSelfAvatar(team, conv));
-  const avatarOff = selfAvatar && !team?.avatar?.enabled;
-  const managerOff = Boolean(team && conv && isAdmin(team, hubs) && conv.type === "manager_dm" && !conv.readonly && !team.manager?.enabled);
+  const inRoom = Boolean(project && conv && (project.conversations || []).some((c) => c.conversationKey === conv.conversationKey));
+  const selfAvatar = Boolean(project && conv && isSelfAvatar(project, conv));
+  const avatarOff = selfAvatar && !project?.avatar?.enabled;
+  const managerOff = Boolean(project && conv && isAdmin(project, hubs) && conv.type === "manager_dm" && !conv.readonly && !project.manager?.enabled);
   const setupOff = avatarOff || managerOff;
   const locked = Boolean(conv && (conv.readonly || conv.closed || setupOff));
-  const waiting = pendingCards(team, conv, messages, hubs, plan, planLoaded);
-  const showPeerTabs = Boolean(team && conv && rowKey(team, conv, hubs).startsWith("p:"));
-  const agentInfo = setupOff ? null : convAgentInfo(team, conv, hubs, t);
+  const waiting = pendingCards(project, conv, messages, hubs, plan, planLoaded);
+  const showPeerTabs = Boolean(project && conv && !conv.closed && rowKey(project, conv).startsWith("p:"));
+  const agentInfo = setupOff ? null : convAgentInfo(project, conv, hubs, t);
   const goSettingsText = t("feed.goSettings");
 
-  const activeConvId = conv?.conversation_id || "";
-  const rows = team ? teamRows(team, hubs, messagesByConv) : [];
+  const activeConvId = conv?.conversationKey || "";
+  const rows = project ? projectRows(project, hubs, messagesByConv) : [];
   const live = rows.filter((row) => !row.key.startsWith("ro:"));
   const ros = rows.filter((row) => row.key.startsWith("ro:"));
-  const roShown = Boolean(team && roOpen[team.team_id]);
+  const roShown = Boolean(project && roOpen[project.projectKey]);
   const roN = ros.reduce((sum, row) => sum + rowUnread(row, activeConvId), 0);
-  const admin = Boolean(team && isAdmin(team, hubs));
+  const admin = Boolean(project && isAdmin(project, hubs));
   const roTip = admin
     ? t(roShown ? "side.hideManagerRo" : "side.showManagerRo")
     : t(roShown ? "side.hideAvatarRo" : "side.showAvatarRo");
 
-  function renderConvCard(currentTeam: Team, row: ConvRow, ro: boolean) {
-    const picked = pickRowConv(currentTeam, row, activeConvId);
+  function renderConvCard(currentProject: Project, row: ConvRow, ro: boolean) {
+    const picked = pickRowConv(currentProject, row, activeConvId);
     if (!picked) return null;
     const count = rowUnread(row, activeConvId);
-    const title = rowTitle(currentTeam, row, t);
+    const title = rowTitle(currentProject, row, t);
     const { msg, conv: srcConv } = rowLastMsg(row, messagesByConv);
-    const preview = msg ? clipText(msgPreview(msg, isSelfAvatar(currentTeam, srcConv || picked), t), 44) : t("board.noMessagesYet");
+    const preview = msg ? clipText(msgPreview(msg, isSelfAvatar(currentProject, srcConv || picked), t), 44) : t("board.noMessagesYet");
     const at = msg ? clock(msg.created_at) : "";
     const pin = rowIsAi(row) || picked.type === "group";
     const cls = `conv-card${ro ? " is-ro" : ""}${count && !ro ? " is-unread" : ""}${pin ? " is-pin" : ""}`;
@@ -131,7 +145,7 @@ export function ChatDock({
         type="button"
         className={cls}
         aria-label={count ? t("side.convUnread", { title, count }) : title}
-        onClick={() => onOpenConv(currentTeam.team_id, picked.conversation_id)}
+        onClick={() => onOpenConv(currentProject.projectKey, picked.conversationKey)}
       >
         <span className="conv-card-top">
           <span className="conv-card-nm">{title}</span>
@@ -151,19 +165,19 @@ export function ChatDock({
       id="mainPane"
       aria-label={t("main.label")}
       style={style}
-      hidden={!team}
+      hidden={!project}
     >
       <div className="chat-list-view" id="chatListView" hidden={inRoom}>
         <div className="chat-list-head" id="chatListHead">
           <h2>{t("board.chatList")}</h2>
-          {team && ros.length ? (
+          {project && ros.length ? (
             <button
               type="button"
               className="act ghost ico ro-btn"
               aria-pressed={roShown}
               aria-label={roTip}
               data-tip={roTip}
-              onClick={() => setRoOpen((prev) => ({ ...prev, [team.team_id]: !roShown }))}
+              onClick={() => setRoOpen((prev) => ({ ...prev, [project.projectKey]: !roShown }))}
             >
               <i className={`ph ph-${roShown ? "eye" : "eye-slash"}`} aria-hidden="true" />
               {!roShown && roN ? <span className="u-dot muted" aria-hidden="true" /> : null}
@@ -171,31 +185,30 @@ export function ChatDock({
           ) : null}
         </div>
         <div className="chat-list-body" id="chatListBody">
-          {team?.hub_status === "failed" ? (
+          {project?.hub_status === "failed" ? (
             <div className="chat-reconn" role="status">
               <i className="ph ph-wifi-slash" aria-hidden="true" />
               <span>{hubText("failed", t)}</span>
             </div>
           ) : null}
-          {team ? live.map((row) => renderConvCard(team, row, false)) : null}
-          {team && roShown ? ros.map((row) => renderConvCard(team, row, true)) : null}
+          {project ? live.map((row) => renderConvCard(project, row, false)) : null}
+          {project && roShown ? ros.map((row) => renderConvCard(project, row, true)) : null}
         </div>
       </div>
 
       <div className="chat-room-view" id="chatRoomView" hidden={!inRoom}>
         <Header
-          team={team}
+          project={project}
           conv={conv}
-          hubs={hubs}
           railOn={railOn && !!conv}
           onBack={onBackToList}
           onToggle={onToggleRail}
           onMembers={onMembers}
         />
         <Feed
-          teams={teams}
+          projects={projects}
           hubs={hubs}
-          team={team}
+          project={project}
           conv={conv}
           messages={messages}
           stick={stick}
@@ -235,17 +248,22 @@ export function ChatDock({
               {agentInfo ? (
                 <div id="agentState" className={`agent-bar ${agentInfo.tone}`} data-state={agentInfo.tone} role="status" aria-live="polite">
                   <i className={`ph ph-${agentInfo.icon}`} aria-hidden="true" />
-                  <span>{agentInfo.text}</span>
+                  <span className="agent-action">{agentInfo.text}</span>
+                  {agentInfo.progress ? (
+                    <span className="run-metrics" aria-live="off">
+                      {agentInfo.progress.step ? <span className="run-step">{t("agentBar.step", { n: agentInfo.progress.step })}</span> : null}
+                      <Elapsed key={agentInfo.progress.started_ms} start={agentInfo.progress.started_ms} />
+                    </span>
+                  ) : null}
                 </div>
               ) : null}
               <PeerTabs
-                team={team}
+                project={project}
                 conv={conv}
-                hubs={hubs}
                 onPick={(which, peerId) => {
-                  if (!team) return;
-                  if (which === "agent" && !agentOn(team, peerId)) return;
-                  onPeer(which === "person" ? "member" : peerAgent(team, peerId), peerId);
+                  if (!project) return;
+                  if (which === "agent" && !agentOn(project, peerId)) return;
+                  onPeer(which === "person" ? "member" : "avatar", peerId);
                 }}
               />
             </div>
@@ -256,7 +274,7 @@ export function ChatDock({
               <button
                 className="act line"
                 type="button"
-                aria-label={t("common.actionOf", { action: goSettingsText, name: team?.name || team?.team_id || "" })}
+                aria-label={t("common.actionOf", { action: goSettingsText, name: project?.name || project?.project_id || "" })}
                 onClick={onSettings}
               >
                 {goSettingsText}
@@ -266,7 +284,7 @@ export function ChatDock({
           <Composer
             ref={composerRef}
             hidden={!conv || locked}
-            team={team}
+            project={project}
             conv={conv}
             onError={onError}
             onSend={onSend}
@@ -274,7 +292,7 @@ export function ChatDock({
         </div>
         <Rail
           open={railOn && !!conv}
-          team={team}
+          project={project}
           conv={conv}
           messages={messages}
           onClose={onCloseRail}

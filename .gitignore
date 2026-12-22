@@ -1,7 +1,7 @@
 # Dependencies
 node_modules/
 .pnpm-store/
-pnpm-workspace.yaml
+!*/pnpm-workspace.yaml
 
 # Build & generated artifacts
 dist/

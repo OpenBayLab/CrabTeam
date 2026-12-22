@@ -27,13 +27,19 @@ export function Mask({
     if (!open || !mounted) return;
     let inner = 0;
     const outer = requestAnimationFrame(() => {
-      inner = requestAnimationFrame(() => setOn(true));
+      inner = requestAnimationFrame(() => {
+        setOn(true);
+        const root = document.getElementById(id);
+        const field = root?.querySelector<HTMLInputElement>("#teamName, #projectName, #joinUrlInput, #invName, #pickQuery");
+        (field ?? root?.querySelector<HTMLButtonElement>("#confirmNo, #guideOk"))?.focus({ preventScroll: true });
+        if (field?.id === "teamName") field.select();
+      });
     });
     return () => {
       cancelAnimationFrame(outer);
       cancelAnimationFrame(inner);
     };
-  }, [open, mounted]);
+  }, [open, mounted, id]);
   return (
     <div id={id} className={`mask${on ? " on" : ""}`} hidden={!mounted} inert={!open}>
       <button type="button" className="mask-hit" aria-label={label} onClick={onBackdrop} />

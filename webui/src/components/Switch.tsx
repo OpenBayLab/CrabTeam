@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef } from "react";
 
 function runSwitchAnim(swEl: HTMLElement | null, on: boolean, prevOn: boolean) {
   const knob = swEl?.querySelector<HTMLElement>(".sw-knob");
-  if (!swEl || !knob) return;
+  if (!swEl || !knob || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   const trackW = swEl.clientWidth || (swEl.classList.contains("sw-sm") ? 34 : 44);
   const knobW = knob.offsetHeight || (swEl.classList.contains("sw-sm") ? 14 : 18);
   const pad = Math.round((swEl.clientHeight - knobW) / 2) || 3;

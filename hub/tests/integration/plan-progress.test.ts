@@ -61,9 +61,12 @@ describe("plan progress", () => {
     const port = started.port;
     const bound = await json(port, "/v1/bind", { method: "POST", body: { code: (await started.auth.createAdmin("管理员")).code } });
     const adminToken = String(bound.payload.access_token);
+    const createdTeam = await json(port, "/v1/teams", { method: "POST", token: adminToken, body: { name: "研发组" } });
+    expect(createdTeam.status).toBe(200);
+    const teamId = String(createdTeam.payload.team_id);
     const adminId = String((bound.payload.user as { user_id: string }).user_id);
-    const created = await json(port, "/v1/teams", { method: "POST", token: adminToken, body: { name: "发布", utc_offset: 8 } });
-    const teamId = String(created.payload.team_id);
+    const created = await json(port, `/v1/teams/${teamId}/projects`, { method: "POST", token: adminToken, body: { name: "发布", utc_offset: 8 } });
+    const projectId = String(created.payload.project_id);
     const conversations = created.payload.conversations as { conversation_id: string; type: string }[];
     const groupId = conversations.find((item) => item.type === "group")?.conversation_id ?? "";
     const adminDm = conversations.find((item) => item.type === "manager_dm")?.conversation_id ?? "";
@@ -72,11 +75,14 @@ describe("plan progress", () => {
       token: adminToken,
       body: { display_name: "B" },
     });
+    expect((await json(port, `/v1/projects/${projectId}/members`, {
+      method: "POST", token: adminToken, body: { invite_ids: [invited.payload.invite_id] },
+    })).status).toBe(200);
     const joined = await json(port, "/v1/join", { method: "POST", body: { code: codeOf(String(invited.payload.url)) } });
     const memberToken = String(joined.payload.access_token);
     const memberId = String((joined.payload.user as { user_id: string }).user_id);
 
-    const drafted = await json(port, `/v1/teams/${teamId}/plan/drafts`, {
+    const drafted = await json(port, `/v1/projects/${projectId}/plan/drafts`, {
       method: "POST",
       token: adminToken,
       body: planOf(adminId, memberId, ""),
@@ -87,14 +93,14 @@ describe("plan progress", () => {
     const card = (cards.payload.messages as { kind: string; payload?: { draft_id: string } }[]).find((item) => item.kind === "plan_confirm");
     expect(card?.payload?.draft_id).toBe(draftId);
 
-    const denied = await json(port, `/v1/teams/${teamId}/plan/drafts/${draftId}/confirm`, { method: "POST", token: memberToken });
+    const denied = await json(port, `/v1/projects/${projectId}/plan/drafts/${draftId}/confirm`, { method: "POST", token: memberToken });
     expect(denied.status).toBe(403);
-    const confirmed = await json(port, `/v1/teams/${teamId}/plan/drafts/${draftId}/confirm`, { method: "POST", token: adminToken });
+    const confirmed = await json(port, `/v1/projects/${projectId}/plan/drafts/${draftId}/confirm`, { method: "POST", token: adminToken });
     expect(confirmed.status).toBe(200);
     expect(confirmed.payload.version).toBe(1);
     const synced = await json(port, "/v1/sync", { token: adminToken });
-    const team = (synced.payload.teams as { status: string }[])[0];
-    expect(team.status).toBe("进行中");
+    const project = (synced.payload.projects as { status: string }[])[0];
+    expect(project.status).toBe("进行中");
 
     const todo = {
       id: "T1",
@@ -109,21 +115,21 @@ describe("plan progress", () => {
       history: [],
     };
     const states = { M1: "active", M2: "pending", M3: "pending" };
-    const missing = await json(port, `/v1/teams/${teamId}/progress`, {
+    const missing = await json(port, `/v1/projects/${projectId}/progress`, {
       method: "PUT",
       token: adminToken,
       body: { base_version: 0, trigger: "new_plan", milestone_states: states, todos: [] },
     });
     expect(missing.status).toBe(400);
     expect(missing.payload.message).toBe("可启动 milestone 没有 TODO");
-    const put = await json(port, `/v1/teams/${teamId}/progress`, {
+    const put = await json(port, `/v1/projects/${projectId}/progress`, {
       method: "PUT",
       token: adminToken,
       body: { base_version: 0, trigger: "new_plan", milestone_states: states, todos: [todo] },
     });
     expect(put.status).toBe(200);
     expect(put.payload).not.toHaveProperty("basis_states");
-    const patched = await json(port, `/v1/teams/${teamId}/progress/todos/T1`, {
+    const patched = await json(port, `/v1/projects/${projectId}/progress/todos/T1`, {
       method: "PATCH",
       token: adminToken,
       body: { status: "done", note: "做完了" },
@@ -131,24 +137,24 @@ describe("plan progress", () => {
     expect(patched.status).toBe(200);
     expect((patched.payload.history as unknown[]).length).toBe(1);
 
-    expect((await json(port, `/v1/teams/${teamId}/milestones/M1/status`, {
+    expect((await json(port, `/v1/projects/${projectId}/milestones/M1/status`, {
       method: "POST",
       token: adminToken,
       body: { status: "done" },
     })).status).toBe(200);
 
-    const redrafted = await json(port, `/v1/teams/${teamId}/plan/drafts`, {
+    const redrafted = await json(port, `/v1/projects/${projectId}/plan/drafts`, {
       method: "POST",
       token: adminToken,
       body: planOf(adminId, memberId, "补充范围"),
     });
     const draftId2 = String(redrafted.payload.draft_id);
-    const confirmed2 = await json(port, `/v1/teams/${teamId}/plan/drafts/${draftId2}/confirm`, { method: "POST", token: adminToken });
+    const confirmed2 = await json(port, `/v1/projects/${projectId}/plan/drafts/${draftId2}/confirm`, { method: "POST", token: adminToken });
     expect(confirmed2.payload.version).toBe(2);
 
-    await json(port, `/v1/teams/${teamId}/milestones/M2/status`, { method: "POST", token: adminToken, body: { status: "done" } });
-    await json(port, `/v1/teams/${teamId}/milestones/M3/status`, { method: "POST", token: adminToken, body: { status: "done" } });
-    const view = await json(port, `/v1/teams/${teamId}/project`, { token: memberToken });
+    await json(port, `/v1/projects/${projectId}/milestones/M2/status`, { method: "POST", token: adminToken, body: { status: "done" } });
+    await json(port, `/v1/projects/${projectId}/milestones/M3/status`, { method: "POST", token: adminToken, body: { status: "done" } });
+    const view = await json(port, `/v1/projects/${projectId}/overview`, { token: memberToken });
     expect(view.payload.status).toBe("待验收");
     expect((view.payload.plan as { version: number }).version).toBe(2);
 

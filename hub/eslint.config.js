@@ -23,7 +23,7 @@ function entry(name) {
   };
 }
 
-const entryOnly = ["store", "auth", "api", "team", "message", "project", "event", "files", "agentlink", "sandbox"].map(entry);
+const entryOnly = ["store", "auth", "api", "team", "planning", "message", "project", "event", "files", "agentlink", "sandbox"].map(entry);
 
 export default tseslint.config(
   { ignores: ["dist/**", "node_modules/**", "dev_data/**", ".tmp/**", "assets/download/**"] },
@@ -38,7 +38,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["src/auth/**/*.ts", "src/shared/**/*.ts", "src/team/**/*.ts", "src/message/**/*.ts", "src/project/**/*.ts", "src/event/**/*.ts", "src/files/**/*.ts", "src/agentlink/**/*.ts", "src/sandbox/**/*.ts"],
+    files: ["src/auth/**/*.ts", "src/shared/**/*.ts", "src/team/**/*.ts", "src/planning/**/*.ts", "src/message/**/*.ts", "src/project/**/*.ts", "src/event/**/*.ts", "src/files/**/*.ts", "src/agentlink/**/*.ts", "src/sandbox/**/*.ts"],
     ignores: ["**/*.test.ts"],
     rules: {
       "no-restricted-imports": ["error", { paths: [...fsBan, ...httpBan], patterns: entryOnly }],

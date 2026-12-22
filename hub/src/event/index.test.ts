@@ -38,7 +38,7 @@ describe("event", () => {
         return timers.length;
       },
       cancel: () => undefined,
-      roster: async () => [{ team_id: "tm_1", user_ids: ["usr_a", "usr_b"] }],
+      roster: async () => [{ project_id: "pr_1", user_ids: ["usr_a", "usr_b"] }],
     });
     const stop = event.start();
     expect(timers[0]?.ms).toBe(10_000);
@@ -51,11 +51,11 @@ describe("event", () => {
     expect(event.isOnline("usr_b")).toBe(true);
     const tail = await event.poll("usr_b", "cursor" in mid ? mid.cursor : "", 0);
     expect("events" in tail ? tail.events : []).toEqual([
-      expect.objectContaining({ type: "presence.changed", team_id: "tm_1", user_id: "usr_a", online: false }),
+      expect.objectContaining({ type: "presence.changed", project_id: "pr_1", user_id: "usr_a", online: false }),
     ]);
     const seen = await event.poll("usr_a", null, 0);
     const caught = await event.poll("usr_a", "cursor" in seen ? seen.cursor : "", 0);
-    event.publish(["usr_a"], { type: "read.updated", team_id: "tm_1", conversation_id: "c1", seq: 4 });
+    event.publish(["usr_a"], { type: "read.updated", project_id: "pr_1", conversation_id: "c1", seq: 4 });
     const mine = await event.poll("usr_a", "cursor" in caught ? caught.cursor : "", 0);
     const other = await event.poll("usr_b", "cursor" in tail ? tail.cursor : "", 0);
     expect("events" in mine ? mine.events : []).toEqual([

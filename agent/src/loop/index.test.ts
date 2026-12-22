@@ -25,7 +25,7 @@ async function makeRoot(): Promise<string> {
 
 const managerAgent: AgentRow = {
   agent_id: "ag_mgr",
-  team_id: "tm_1",
+  project_id: "pr_1",
   owner_id: "usr_admin",
   type: "manager",
   enabled: true,
@@ -39,7 +39,7 @@ function makeWake(id: string, source: Wake["source"] = "message"): Wake {
     agent_type: "manager",
     due_at: 1_700_000_000_000,
     source,
-    ref: { conversation_id: "tm_1.dm" },
+    ref: { conversation_id: "pr_1.dm" },
   };
 }
 
@@ -76,7 +76,7 @@ describe("loop", () => {
             tool_calls: [{
               id: "call_ok",
               type: "function",
-              function: { name: "send_message", arguments: JSON.stringify({ conversation_id: "tm_1.dm", text: "已修正" }) },
+              function: { name: "send_message", arguments: JSON.stringify({ conversation_id: "pr_1.dm", text: "已修正" }) },
             }],
           };
         }
@@ -100,9 +100,9 @@ describe("loop", () => {
       },
       link: {
         async callHub(cmd) {
-          if (cmd.cmd === "context.team") return { utc_offset: 8, members: [], conversations: [] };
+          if (cmd.cmd === "context.project") return { utc_offset: 8, members: [], conversations: [] };
           if (cmd.cmd === "manager.pending") {
-            return { items: [{ conversation_id: "tm_1.dm", seq: 1, text: "你好" }], last_time_wake_at: null };
+            return { items: [{ conversation_id: "pr_1.dm", seq: 1, text: "你好" }], last_time_wake_at: null };
           }
           if (cmd.cmd === "manager.ack") {
             acked.push(cmd);
@@ -124,13 +124,13 @@ describe("loop", () => {
     expect(toolExecs).toBe(1);
     expect(memoryReads).toBe(1);
     expect(acked).toHaveLength(1);
-    expect(acked[0]?.delivered).toEqual({ "tm_1.dm": 1 });
+    expect(acked[0]?.delivered).toEqual({ "pr_1.dm": 1 });
   });
 
   it("当前轮工具事务完成后通过 followUp 无缝续接运行期间排队的新消息并合并 ack", async () => {
     const root = await makeRoot();
     const wakes = createWakes(root);
-    let pendingList = [{ conversation_id: "tm_1.dm", seq: 1, text: "第一条指令" }];
+    let pendingList = [{ conversation_id: "pr_1.dm", seq: 1, text: "第一条指令" }];
     let drainedOnce = false;
     const seenPrompts: string[] = [];
     const acked: Record<string, unknown>[] = [];
@@ -146,7 +146,7 @@ describe("loop", () => {
             tool_calls: [{
               id: "c1",
               type: "function",
-              function: { name: "get_project", arguments: JSON.stringify({ team_id: "tm_1" }) },
+              function: { name: "get_project", arguments: JSON.stringify({ project_id: "pr_1" }) },
             }],
           };
         }
@@ -172,7 +172,7 @@ describe("loop", () => {
       },
       link: {
         async callHub(cmd) {
-          if (cmd.cmd === "context.team") return { utc_offset: 0, members: [], conversations: [] };
+          if (cmd.cmd === "context.project") return { utc_offset: 0, members: [], conversations: [] };
           if (cmd.cmd === "manager.pending") return { items: pendingList, last_time_wake_at: null };
           if (cmd.cmd === "manager.ack") {
             acked.push(cmd);
@@ -190,8 +190,8 @@ describe("loop", () => {
         if (drainedOnce) return [];
         drainedOnce = true;
         pendingList = [
-          { conversation_id: "tm_1.dm", seq: 1, text: "第一条指令" },
-          { conversation_id: "tm_1.dm", seq: 2, text: "补充后续消息" },
+          { conversation_id: "pr_1.dm", seq: 1, text: "第一条指令" },
+          { conversation_id: "pr_1.dm", seq: 2, text: "补充后续消息" },
         ];
         return [makeWake("w2")];
       },
@@ -200,7 +200,7 @@ describe("loop", () => {
     expect(seenPrompts).toHaveLength(3);
     expect(seenPrompts[1]).not.toContain("补充后续消息");
     expect(seenPrompts[2]).toContain("补充后续消息");
-    expect(acked[0]?.delivered).toEqual({ "tm_1.dm": 2 });
+    expect(acked[0]?.delivered).toEqual({ "pr_1.dm": 2 });
   });
 
   it("遇到上下文超限错误时自动紧急压缩并完成重试，且中途瞬时错误自动微重试", async () => {
@@ -235,7 +235,7 @@ describe("loop", () => {
             tool_calls: [{
               id: "c_proj",
               type: "function",
-              function: { name: "get_project", arguments: JSON.stringify({ team_id: "tm_1" }) },
+              function: { name: "get_project", arguments: JSON.stringify({ project_id: "pr_1" }) },
             }],
           };
         }
@@ -262,7 +262,7 @@ describe("loop", () => {
       },
       link: {
         async callHub(cmd) {
-          if (cmd.cmd === "context.team") return { utc_offset: 0, members: [], conversations: [] };
+          if (cmd.cmd === "context.project") return { utc_offset: 0, members: [], conversations: [] };
           if (cmd.cmd === "manager.pending") return { items: [], last_time_wake_at: null };
           return { ok: true, result: {} };
         },
@@ -277,21 +277,16 @@ describe("loop", () => {
     expect(String(saved.at(-1)?.content)).toBe("恢复成功");
   });
 
-  it("连续相同非轮询工具调用触发死循环保护", async () => {
+  it("重复工具调用仅受步数上限约束，按模型轮次报告进度", async () => {
     const root = await makeRoot();
     const wakes = createWakes(root);
     let hubExecs = 0;
     let step = 0;
-    let sawGuard = false;
+    const progress: string[] = [];
 
     const llm: Llm = {
-      async complete(messages) {
+      async complete() {
         step += 1;
-        const lastTool = messages.filter((m) => m.role === "tool").at(-1);
-        if (lastTool && String(lastTool.content).includes("连续重复调用")) {
-          sawGuard = true;
-          return { role: "assistant", content: "停止重复", refusal: null };
-        }
         return {
           role: "assistant",
           content: null,
@@ -318,9 +313,10 @@ describe("loop", () => {
         backoff_base_seconds: 1,
         compact_threshold_chars: 50_000,
       },
+      onProgress: (_, n, action) => progress.push(`${n}:${action}`),
       link: {
         async callHub(cmd) {
-          if (cmd.cmd === "context.team") return { utc_offset: 0, members: [], conversations: [] };
+          if (cmd.cmd === "context.project") return { utc_offset: 0, members: [], conversations: [] };
           if (cmd.cmd === "manager.pending") return { items: [], last_time_wake_at: null };
           if (cmd.cmd === "tool.call" && cmd.tool === "LS") hubExecs += 1;
           return { ok: true, result: { entries: [] } };
@@ -329,11 +325,11 @@ describe("loop", () => {
     });
 
     await loop.run(managerAgent, [makeWake("w_doom")]);
-    expect(sawGuard).toBe(true);
-    expect(hubExecs).toBe(2);
+    expect(hubExecs).toBe(8);
+    expect(progress).toEqual(Array.from({ length: 8 }, (_, i) => [`${i+1}:model`, `${i+1}:LS`]).flat());
   });
 
-  it("按团队配置的 language 将默认英文或中文语言要求注入系统提示词与唤醒载荷", async () => {
+  it("按项目配置的 language 将默认英文或中文语言要求注入系统提示词与唤醒载荷", async () => {
     const root = await makeRoot();
     const wakes = createWakes(root);
     const state: { language?: string } = {};
@@ -365,7 +361,7 @@ describe("loop", () => {
       },
       link: {
         async callHub(cmd) {
-          if (cmd.cmd === "context.team") {
+          if (cmd.cmd === "context.project") {
             return {
               utc_offset: 0,
               ...(state.language ? { language: state.language } : {}),
@@ -374,7 +370,7 @@ describe("loop", () => {
             };
           }
           if (cmd.cmd === "manager.pending") {
-            return { items: [{ conversation_id: "tm_1.dm", seq: 1, text: "hi" }], last_time_wake_at: null };
+            return { items: [{ conversation_id: "pr_1.dm", seq: 1, text: "hi" }], last_time_wake_at: null };
           }
           return { ok: true, result: { entries: [] } };
         },
@@ -386,12 +382,12 @@ describe("loop", () => {
     expect(JSON.parse(seenUsers[0]).language).toBe("en");
 
     state.language = "zh-CN";
-    await loop.run({ ...managerAgent, agent_id: "ag_mgr_zh", team_id: "tm_2" }, [makeWake("w_lang_zh")]);
+    await loop.run({ ...managerAgent, agent_id: "ag_mgr_zh", project_id: "pr_2" }, [makeWake("w_lang_zh")]);
     expect(seenSys[1]).toContain("简体中文（zh-CN）");
     expect(JSON.parse(seenUsers[1]).language).toBe("zh-CN");
   });
 
-  it("拒绝工具参数中伪造的跨团队 team_id", async () => {
+  it("拒绝工具参数中伪造的跨项目 project_id", async () => {
     const root = await makeRoot();
     const wakes = createWakes(root);
     let step = 0;
@@ -411,7 +407,7 @@ describe("loop", () => {
               type: "function",
               function: {
                 name: "Read",
-                arguments: JSON.stringify({ team_id: "tm_other", path: "/crabteam-agent/data/secret.md" }),
+                arguments: JSON.stringify({ project_id: "pr_other", path: "/crabteam-agent/data/secret.md" }),
               },
             }],
           };
@@ -437,11 +433,11 @@ describe("loop", () => {
       },
       link: {
         async callHub(cmd) {
-          if (cmd.cmd === "context.team") return { utc_offset: 0, members: [], conversations: [] };
+          if (cmd.cmd === "context.project") return { utc_offset: 0, members: [], conversations: [] };
           if (cmd.cmd === "manager.pending") return { items: [], last_time_wake_at: null };
           if (cmd.cmd === "tool.call") {
-            const args = cmd.args as { team_id?: string };
-            if (args.team_id === "tm_other") forwarded.push(cmd);
+            const args = cmd.args as { project_id?: string };
+            if (args.project_id === "pr_other") forwarded.push(cmd);
           }
           return { ok: true, result: { entries: [] } };
         },
@@ -450,6 +446,6 @@ describe("loop", () => {
 
     await loop.run(managerAgent, [makeWake("w_cross")]);
     expect(forwarded).toHaveLength(0);
-    expect(blockedError).toContain("team_id 不匹配");
+    expect(blockedError).toContain("project_id 不匹配");
   });
 });

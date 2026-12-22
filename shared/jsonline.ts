@@ -109,7 +109,7 @@ export function requestJsonLine(sockPath: string, command: Record<string, unknow
   });
 }
 
-export function connectKeepalive(sockPath: string, hello: Record<string, unknown>): Promise<net.Socket> {
+export function connectKeepalive(sockPath: string, hello: Record<string, unknown>): Promise<{ socket: net.Socket; hello: Record<string, unknown> }> {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(sockPath);
     let buf = "";
@@ -138,12 +138,11 @@ export function connectKeepalive(sockPath: string, hello: Record<string, unknown
           fail(new Error("握手失败"));
           return;
         }
+        ready = true;
+        resolve({ socket, hello: value as Record<string, unknown> });
       } catch {
         fail(new Error("握手失败"));
-        return;
       }
-      ready = true;
-      resolve(socket);
     });
   });
 }

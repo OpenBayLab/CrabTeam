@@ -134,20 +134,29 @@ export function boundToolResult(result: Record<string, unknown>, maxChars = DEFA
   if (raw.length <= maxChars) return raw;
   const shrunk = JSON.stringify(shrinkValue(result, Math.max(200, Math.floor(maxChars * 0.6))));
   if (shrunk.length <= maxChars) return shrunk;
-  const usable = Math.max(120, maxChars - 220);
-  const head = Math.ceil(usable * 0.65);
-  const tail = Math.max(20, usable - head);
-  return JSON.stringify({
-    ok: result.ok !== false,
-    ...(typeof result.error === "string" ? { error: result.error.slice(0, 500) } : {}),
-    truncated: true,
-    omitted_chars: raw.length - head - tail,
-    preview_head: raw.slice(0, head),
-    preview_tail: raw.slice(raw.length - tail),
-  });
+  // 预览再次编码为 JSON 后，引号、反斜杠和控制字符可能让结果超出预算。
+  const preview = (count: number) => {
+    const head = Math.ceil(count * 0.65);
+    const tail = count - head;
+    return JSON.stringify({
+      ok: result.ok !== false,
+      ...(typeof result.error === "string" ? { error: result.error.slice(0, Math.min(500, head)) } : {}),
+      truncated: true,
+      omitted_chars: raw.length - count,
+      preview_head: raw.slice(0, head),
+      preview_tail: raw.slice(raw.length - tail),
+    });
+  };
+  let low = 0;
+  let high = maxChars;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (preview(mid).length <= maxChars) low = mid;
+    else high = mid - 1;
+  }
+  return preview(low);
 }
 
-// 最新一条 user 保留完整 members/conversations 供当轮推理与测试桩解析；历史轮次剥离过期快照以避免成员/在线状态幻觉及上下文膨胀
 export function slimHistoricalWake(content: string): string {
   if (!content.startsWith("{")) return content;
   try {
@@ -155,11 +164,9 @@ export function slimHistoricalWake(content: string): string {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return content;
     if (!("crabteam_wake" in parsed)) return content;
     if (!("members" in parsed) && !("conversations" in parsed)) return content;
-    const slim: Record<string, unknown> = {};
-    for (const key of ["team_id", "agent_id", "agent_type", "owner_id", "wake_id", "now", "timezone", "crabteam_wake"]) {
-      if (key in parsed) slim[key] = parsed[key];
-    }
-    return JSON.stringify(slim);
+    delete parsed.members;
+    delete parsed.conversations;
+    return JSON.stringify(parsed);
   } catch {
     return content;
   }
@@ -172,9 +179,10 @@ function foldToolContent(raw: string): string {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (parsed.pruned === true) return raw;
       ok = parsed.ok !== false;
       if (typeof parsed.error === "string") preview = parsed.error.slice(0, 160);
-      else if ( parsed.result !== undefined ) {
+      else if (parsed.result !== undefined) {
         const inner = typeof parsed.result === "string" ? parsed.result : JSON.stringify(parsed.result);
         preview = inner.slice(0, 160);
       }
@@ -191,112 +199,71 @@ function foldToolContent(raw: string): string {
   });
 }
 
-function trailingToolBatchIndices(messages: ChatMessage[]): Set<number> {
-  const protectedIdx = new Set<number>();
-  let i = messages.length - 1;
-  while (i >= 0 && messages[i]?.role === "tool") {
-    protectedIdx.add(i);
-    i -= 1;
-  }
-  return protectedIdx;
-}
-
-export function projectContextMessages(
-  rawMessages: ChatMessage[],
-  opts: { threshold: number; aggressive?: boolean },
-): ChatMessage[] {
-  const repaired = repairTranscript(rawMessages);
-  const lastUser = lastUserIndex(repaired);
-  const slimmed: ChatMessage[] = repaired.map((msg, idx) => {
-    if (msg.role === "user" && idx < lastUser && typeof msg.content === "string") {
-      return { ...msg, content: slimHistoricalWake(msg.content) };
-    }
-    return msg;
-  });
-
-  const liveBatch = trailingToolBatchIndices(slimmed);
-  const protectBudget = opts.aggressive
-    ? Math.max(600, Math.floor(opts.threshold * 0.15))
-    : Math.max(2_000, Math.floor(opts.threshold * 0.45));
-  const currentTurnCap = Math.max(3_000, Math.floor(opts.threshold * 0.7));
-
-  let toolCharsSeen = 0;
-  const projected = [...slimmed];
-  for (let i = slimmed.length - 1; i >= 0; i -= 1) {
-    const item = slimmed[i];
-    if (!item || item.role !== "tool") continue;
-    const text = contentOf(item);
-    toolCharsSeen += text.length;
-    if (liveBatch.has(i)) continue;
-    const inCurrentTurn = i > lastUser;
-    if (inCurrentTurn && !opts.aggressive && toolCharsSeen <= currentTurnCap) continue;
-    if (toolCharsSeen <= protectBudget) continue;
-    if (text.length > PRUNE_MIN_TOOL_CHARS) {
-      projected[i] = { ...item, content: foldToolContent(text) };
+function pruneHistory(messages: ChatMessage[], threshold: number, force: boolean): ChatMessage[] {
+  const lastUser = lastUserIndex(messages);
+  const protect = force ? Math.max(600, threshold * 0.15) : Math.max(2_000, threshold * 0.45);
+  const currentTurn = force ? protect : Math.max(3_000, threshold * 0.7);
+  const next = messages.slice();
+  let trailing = true;
+  let toolChars = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const item = messages[i];
+    if (item.role === "tool") {
+      const text = contentOf(item);
+      toolChars += text.length;
+      if (trailing || toolChars <= (i > lastUser ? currentTurn : protect)) continue;
+      const content = foldToolContent(text);
+      if (content.length < text.length) next[i] = { ...item, content };
+    } else {
+      trailing = false;
+      if (item.role === "user" && i < lastUser && typeof item.content === "string") {
+        const content = slimHistoricalWake(item.content);
+        if (content.length < item.content.length) next[i] = { ...item, content };
+      }
     }
   }
-  return projected;
+  return next;
 }
 
 export interface CompactionPlan {
   early: ChatMessage[];
   recent: ChatMessage[];
-  mergeRecentIntoSummaryTurn?: boolean;
 }
 
 export function planCompaction(
-  rawMessages: ChatMessage[],
+  messages: ChatMessage[],
   threshold: number,
   opts?: { force?: boolean },
 ): CompactionPlan | null {
-  const repaired = repairTranscript(rawMessages);
-  if (repaired.length < 2) return null;
-  const projected = projectContextMessages(repaired, { threshold, aggressive: opts?.force });
-  const overProjected = charsOf(projected) > threshold;
-  const overRaw = charsOf(repaired) > Math.floor(threshold * 2.5);
-  if (!opts?.force && !overProjected && !overRaw) return null;
+  const force = opts?.force ?? false;
+  if (!force && charsOf(messages) <= threshold) return null;
+  const pruned = pruneHistory(messages, threshold, force);
+  const pruneOnly = pruned.some((item, i) => item !== messages[i]) ? { early: [], recent: pruned } : null;
+  if (!force && charsOf(pruned) <= threshold) return pruneOnly;
 
-  const lastUser = lastUserIndex(repaired);
-  const budget = opts?.force
-    ? Math.max(400, Math.floor(threshold * 0.25))
-    : Math.max(1, Math.floor(threshold * 0.45));
+  const lastUser = lastUserIndex(pruned);
+  if (lastUser < 0) return pruneOnly;
+  const budget = force ? Math.max(400, threshold * 0.25) : Math.max(1, threshold * 0.45);
+  let size = 0;
+  let cut = lastUser;
+  for (let i = pruned.length - 1; i >= 0; i--) {
+    size += JSON.stringify(pruned[i]).length;
+    if (pruned[i].role === "user" && i > 0) cut = i;
+    if (size >= budget && i <= lastUser) break;
+  }
 
-  let acc = 0;
-  let cut = repaired.length;
-  for (let i = projected.length - 1; i >= 0; i -= 1) {
-    const item = projected[i];
-    if (!item) continue;
-    acc += JSON.stringify(item).length;
-    if (acc >= budget) {
-      cut = i;
-      break;
+  // 单轮也可能撑满窗口。保留原始唤醒，保证恢复时仍可解析 wake_id 和待确认的消息。
+  if (cut === 1 && contentOf(messages[0]).startsWith("摘要：")) cut = lastUser;
+  const summaryOnly = cut === 1 && contentOf(messages[0]).startsWith("摘要：");
+  if (cut === 0 || summaryOnly || charsOf(pruned.slice(lastUser)) >= threshold) {
+    for (let i = pruned.length - 1; i > lastUser + 1; i--) {
+      if (toolCallsOf(pruned[i]).length) {
+        return { early: messages.slice(0, i), recent: [pruned[lastUser], ...pruned.slice(i)] };
+      }
     }
   }
-  if (lastUser >= 0 && cut > lastUser) cut = lastUser;
-  while (cut > 0 && repaired[cut]?.role !== "user") cut -= 1;
-  if (cut <= 0 && lastUser > 0) cut = lastUser;
-
-  if (cut > 0) {
-    return { early: repaired.slice(0, cut), recent: repaired.slice(cut) };
-  }
-
-  if (!opts?.force) return null;
-
-  let lastAssistantWithTools = -1;
-  for (let i = repaired.length - 1; i >= 1; i -= 1) {
-    if (toolCallsOf(repaired[i]).length > 0) {
-      lastAssistantWithTools = i;
-      break;
-    }
-  }
-  if (lastAssistantWithTools > 1) {
-    return {
-      early: repaired.slice(0, lastAssistantWithTools),
-      recent: repaired.slice(lastAssistantWithTools),
-      mergeRecentIntoSummaryTurn: true,
-    };
-  }
-  return null;
+  if (cut === 0 || summaryOnly) return pruneOnly;
+  return { early: messages.slice(0, cut), recent: pruned.slice(cut) };
 }
 
 function formatMessageForSummary(msg: ChatMessage): string {
@@ -355,18 +322,7 @@ export function normalizeCompactionSummary(raw: string | null | undefined): stri
   return trimmed.startsWith("摘要：") ? trimmed : `摘要：${trimmed}`;
 }
 
-export function applyCompactionPlan(
-  plan: CompactionPlan,
-  summaryText: string | null | undefined,
-  originalFirstUser?: ChatMessage,
-): ChatMessage[] {
-  const summary = normalizeCompactionSummary(summaryText);
-  if (plan.mergeRecentIntoSummaryTurn && originalFirstUser?.role === "user") {
-    const originText = slimHistoricalWake(contentOf(originalFirstUser));
-    return [
-      { role: "user", content: `${summary}\n\n当前轮原始唤醒：\n${originText}` },
-      ...plan.recent,
-    ];
-  }
-  return [{ role: "user", content: summary }, ...plan.recent];
+export function applyCompactionPlan(plan: CompactionPlan, summaryText?: string | null): ChatMessage[] {
+  if (!plan.early.length) return plan.recent;
+  return [{ role: "user", content: normalizeCompactionSummary(summaryText) }, ...plan.recent];
 }

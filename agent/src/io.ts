@@ -21,7 +21,8 @@ export async function writeText(file: string, text: string): Promise<void> {
 export async function readJsonFile<T>(file: string, fallback: T): Promise<T> {
   try {
     return JSON.parse(await readText(file)) as T;
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return fallback;
   }
 }
@@ -44,8 +45,9 @@ export async function readJsonl(file: string): Promise<unknown[]> {
   try {
     const text = await readText(file);
     return text.split("\n").filter(Boolean).map((line) => JSON.parse(line) as unknown);
-  } catch {
-    return [];
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
   }
 }
 

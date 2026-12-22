@@ -4,7 +4,7 @@ import type { AgentRow } from "../registry/index.js";
 import type { Wake } from "../wakes/index.js";
 
 function agent(id: string, owner: string, type: AgentRow["type"] = "manager"): AgentRow {
-  return { agent_id: id, team_id: "tm_1", owner_id: owner, type, enabled: true };
+  return { agent_id: id, project_id: "pr_1", owner_id: owner, type, enabled: true };
 }
 
 function wake(id: string, agentId: string, owner: string, extra: Partial<Wake> = {}): Wake {

@@ -2,11 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { downloadUrl, fileUrl } from "../api";
 import { clipText, fmtDue, isSelfAvatar, msgPreview, senderName, sizeText } from "../derive";
 import { useI18n, type TranslateFn } from "../i18n";
-import type { Conversation, Message, Team } from "../types";
+import type { Conversation, Message, Project } from "../types";
 import { DownloadButton } from "./DownloadButton";
 
-function hay(msg: Message, team: Team, self: boolean, t: TranslateFn): string {
-  return [msgPreview(msg, self, t), senderName(team, msg.sender || {}, t), ...(msg.files || []).map((file) => file.name)].join("\n").toLowerCase();
+function hay(msg: Message, project: Project, self: boolean, t: TranslateFn): string {
+  return [msgPreview(msg, self, t), senderName(project, msg.sender || {}, t), ...(msg.files || []).map((file) => file.name)].join("\n").toLowerCase();
 }
 
 function Mark({ text, query }: { text: string; query: string }) {
@@ -18,7 +18,7 @@ function Mark({ text, query }: { text: string; query: string }) {
 
 export function Rail({
   open,
-  team,
+  project,
   conv,
   messages,
   onClose,
@@ -26,7 +26,7 @@ export function Rail({
   onError,
 }: {
   open: boolean;
-  team: Team | null;
+  project: Project | null;
   conv: Conversation | null;
   messages: Message[];
   onClose: () => void;
@@ -39,7 +39,7 @@ export function Rail({
   const [shown, setShown] = useState(false);
   const focus = useRef(false);
   const input = useRef<HTMLInputElement>(null);
-  const convId = conv?.conversation_id || "";
+  const convId = conv?.conversationKey || "";
 
   useEffect(() => { setQuery(""); }, [convId]);
   useEffect(() => {
@@ -61,18 +61,18 @@ export function Rail({
     file,
     seq: msg.seq,
     at: msg.created_at,
-    who: team ? senderName(team, msg.sender || {}, t) : "",
+    who: project ? senderName(project, msg.sender || {}, t) : "",
   }))).sort((a, b) => String(b.at).localeCompare(String(a.at)));
   const needle = query.trim().toLowerCase();
-  const self = !!(team && conv && isSelfAvatar(team, conv));
-  const hits = team && needle
-    ? messages.filter((msg) => hay(msg, team, self, t).includes(needle)).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+  const self = !!(project && conv && isSelfAvatar(project, conv));
+  const hits = project && needle
+    ? messages.filter((msg) => hay(msg, project, self, t).includes(needle)).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
     : [];
   const label = t("rail.label");
 
   return (
     <aside className={shown ? "on" : ""} id="rail" aria-label={label} inert={!open}>
-      {conv && team ? (
+      {conv && project ? (
         <>
           <div className="rail-h">
             <div className="stabs" role="tablist" aria-label={label}>
@@ -98,18 +98,18 @@ export function Rail({
                 if (hits[0]) onJump(hits[0].seq);
               }}
             />
-            <button className="act ghost ico" type="button" aria-label={t("rail.clearSearch")} data-tip={t("rail.clearSearch")} hidden={!query} onClick={() => { setQuery(""); input.current?.focus(); }}><i className="ph ph-trash" aria-hidden="true" /></button>
+            <button id="railClear" className="act ghost ico" type="button" aria-label={t("rail.clearSearch")} data-tip={t("rail.clearSearch")} hidden={!query} onClick={() => { setQuery(""); input.current?.focus(); }}><i className="ph ph-trash" aria-hidden="true" /></button>
           </div>
           <div className="rail-b" role="tabpanel" id="rail-panel-files" aria-labelledby="rail-tab-files" hidden={tab !== "files"}>
             {files.length ? (
               <ul className="rows">
                 {files.map((item) => (
-                  <li className="drive-row" key={`${item.seq}:${item.file.file_id}`}>
-                    <button type="button" className="drive-go" aria-label={t("rail.locateMessageOf", { target: item.file.name })} onClick={() => onJump(item.seq)}>
+                  <li className="rail-file" key={`${item.seq}:${item.file.file_id}`}>
+                    <button type="button" className="drive-row" aria-label={t("rail.locateMessageOf", { target: item.file.name })} onClick={() => onJump(item.seq)}>
                       <i className="ph ph-file" aria-hidden="true" />
-                      <span className="rt"><b>{item.file.name}</b><small>{item.who} · {fmtDue(item.at, team.utc_offset, t)} · {sizeText(item.file.size)}</small></span>
+                      <span className="rt"><b>{item.file.name}</b><small>{item.who} · {fmtDue(item.at, project.utc_offset, t)} · {sizeText(item.file.size)}</small></span>
                     </button>
-                    <DownloadButton className="act ghost ico" iconOnly label={item.file.name} onError={onError} onDownload={() => downloadUrl(fileUrl(team.team_id, item.file.file_id), item.file.name)} />
+                    <DownloadButton className="act ghost ico" variant="icon" label={item.file.name} onError={onError} onDownload={() => downloadUrl(fileUrl(project.projectKey, item.file.file_id), item.file.name)} />
                   </li>
                 ))}
               </ul>
@@ -121,8 +121,8 @@ export function Rail({
             ) : hits.length ? (
               <ul className="rows">
                 {hits.map((msg) => {
-                  const who = senderName(team, msg.sender || {}, t) || t("common.system");
-                  const due = fmtDue(msg.created_at, team.utc_offset, t);
+                  const who = senderName(project, msg.sender || {}, t) || t("common.system");
+                  const due = fmtDue(msg.created_at, project.utc_offset, t);
                   return (
                     <li key={msg.seq}>
                       <button type="button" className="drive-row" aria-label={t("rail.locateMessageOf", { target: `${who} · ${due}` })} onClick={() => onJump(msg.seq)}>

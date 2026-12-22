@@ -1,8 +1,9 @@
-import { appendFile, mkdir, readFile, readdir, rm, stat, truncate, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, mkdir, readFile, readdir, rm, stat, truncate, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { makeTempDir, removeTempDir } from "../../tests/temp-dir.js";
 import { createStore, type StoreIo } from "./index.js";
+import { allocateId, hubId } from "../shared/ids.js";
 
 const dirs: string[] = [];
 
@@ -17,6 +18,18 @@ async function tempStore() {
 }
 
 describe("store", () => {
+  it("短 ID 预留后不会随项目一起删除", async () => {
+    const { store } = await tempStore();
+    expect(hubId()).toMatch(/^h_[a-z0-9]+[0-9a-f]{16}$/);
+    expect(hubId()).not.toBe(hubId());
+    const ids = await Promise.all([allocateId(store, "u"), allocateId(store, "t"), allocateId(store, "p"), allocateId(store, "p")]);
+    expect(new Set(ids).size).toBe(4);
+    ids.forEach((id, i) => expect(id).toMatch(new RegExp(`^${"utpp"[i]}_[a-z0-9]{8}$`)));
+    await store.removeProject(ids[2]);
+    expect((await store.listDir("ids")).sort()).toEqual(ids.sort());
+    await expect(store.removeProject("p_../other")).rejects.toThrow("非法路径");
+  });
+
   it("原子替换写中途失败不留下半截文件", async () => {
     const { dir, store } = await tempStore();
     const original = { users: [{ user_id: "keep" }] };
@@ -34,7 +47,8 @@ describe("store", () => {
       rm: (target, opts) => rm(target, opts).then(() => undefined),
       readBuffer: (target) => readFile(target),
       appendFile: (target, data) => appendFile(target, data).then(() => undefined),
-      appendBinary: (target, data) => appendFile(target, data).then(() => undefined),
+      writeBinary: (target, data) => writeFile(target, data),
+      copyFile,
       truncate: (target, len) => truncate(target, len).then(() => undefined),
       readdir: (target) => readdir(target),
       stat: async (target) => {
@@ -77,7 +91,7 @@ describe("store", () => {
 
   it("截掉不完整末行，并按偏移读出 last_seq", async () => {
     const { dir, store } = await tempStore();
-    const rel = "teams/tm_ab/messages/tm_ab.cd.jsonl";
+    const rel = "projects/pr_ab/messages/pr_ab.cd.jsonl";
     const full = path.join(dir, rel);
     await mkdir(path.dirname(full), { recursive: true });
     await writeFile(full, "{\"seq\":1}\n{\"seq\":2");

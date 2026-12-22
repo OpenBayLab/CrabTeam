@@ -55,8 +55,11 @@ describe("files drive", () => {
     const port = started.port;
     const bound = await json(port, "/v1/bind", { method: "POST", body: { code: (await started.auth.createAdmin("管理员")).code } });
     const adminToken = String(bound.payload.access_token);
-    const created = await json(port, "/v1/teams", { method: "POST", token: adminToken, body: { name: "发布", utc_offset: 8 } });
-    const teamId = String(created.payload.team_id);
+    const createdTeam = await json(port, "/v1/teams", { method: "POST", token: adminToken, body: { name: "研发组" } });
+    expect(createdTeam.status).toBe(200);
+    const teamId = String(createdTeam.payload.team_id);
+    const created = await json(port, `/v1/teams/${teamId}/projects`, { method: "POST", token: adminToken, body: { name: "发布", utc_offset: 8 } });
+    const projectId = String(created.payload.project_id);
     const groupId = (created.payload.conversations as { conversation_id: string; type: string }[])
       .find((item) => item.type === "group")?.conversation_id ?? "";
 
@@ -66,12 +69,21 @@ describe("files drive", () => {
         token: adminToken,
         body: { display_name: name },
       });
+      expect((await json(port, `/v1/projects/${projectId}/members`, {
+        method: "POST", token: adminToken, body: { invite_ids: [invited.payload.invite_id] },
+      })).status).toBe(200);
       const joined = await json(port, "/v1/join", { method: "POST", body: { code: codeOf(String(invited.payload.url)) } });
       return String(joined.payload.access_token);
     }
     const memberToken = await join("B");
     const otherToken = await join("C");
 
+    expect(created.payload.max_upload_mb).toBe(1);
+    const oversized = await bytes(port, `/v1/conversations/${groupId}/files?name=oversized`, {
+      method: "POST", token: adminToken, body: Buffer.alloc(1024 * 1024 + 1),
+    });
+    expect(oversized.status).toBe(400);
+    expect((await json(port, `/v1/projects/${projectId}`, { method: "PATCH", token: memberToken, body: { name: "越权" } })).status).toBe(403);
     const payload = Buffer.from("hello-file");
     const uploaded = await bytes(port, `/v1/conversations/${groupId}/files?name=note.md`, {
       method: "POST",
@@ -94,36 +106,36 @@ describe("files drive", () => {
     const meta = await json(port, `/v1/staging/${fileId}?meta=1`, { token: otherToken });
     expect(meta.payload.name).toBe("note.md");
 
-    const denied = await bytes(port, `/v1/teams/${teamId}/drive/upload?path=a.txt`, {
+    const denied = await bytes(port, `/v1/projects/${projectId}/drive/upload?path=a.txt`, {
       method: "POST",
       token: memberToken,
       body: Buffer.from("no"),
     });
     expect(denied.status).toBe(403);
-    const written = await bytes(port, `/v1/teams/${teamId}/drive/upload?path=a.txt`, {
+    const written = await bytes(port, `/v1/projects/${projectId}/drive/upload?path=a.txt`, {
       method: "POST",
       token: adminToken,
       body: Buffer.from("yes"),
     });
     expect(written.status).toBe(200);
-    const made = await json(port, `/v1/teams/${teamId}/drive/ops`, {
+    const made = await json(port, `/v1/projects/${projectId}/drive/ops`, {
       method: "POST",
       token: adminToken,
       body: { op: "mkdir", path: "交付物" },
     });
     expect(made.status).toBe(200);
 
-    const copied = await json(port, `/v1/teams/${teamId}/drive/copy`, {
+    const copied = await json(port, `/v1/projects/${projectId}/drive/copy`, {
       method: "POST",
       token: adminToken,
       body: { file_id: fileId, path: "交付物/note.md", as: "manager" },
     });
     expect(copied.status).toBe(200);
-    const listed = await json(port, `/v1/teams/${teamId}/drive?path=${encodeURIComponent("交付物")}`, { token: otherToken });
+    const listed = await json(port, `/v1/projects/${projectId}/drive?path=${encodeURIComponent("交付物")}`, { token: otherToken });
     expect(listed.status).toBe(200);
     const entry = (listed.payload.entries as { name: string; source: { by: string } | null }[]).find((item) => item.name === "note.md");
     expect(entry?.source?.by).toBe("manager");
-    const formal = await bytes(port, `/v1/teams/${teamId}/drive/file?path=${encodeURIComponent("交付物/note.md")}`, { token: otherToken });
+    const formal = await bytes(port, `/v1/projects/${projectId}/drive/file?path=${encodeURIComponent("交付物/note.md")}`, { token: otherToken });
     expect(formal.body.equals(payload)).toBe(true);
 
     const tooBig = await fetch(`http://127.0.0.1:${port}/v1/conversations/${groupId}/files?name=big.bin`, {

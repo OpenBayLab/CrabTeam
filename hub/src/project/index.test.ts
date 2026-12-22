@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { createServices } from "../bootstrap.js";
-import type { PlanBody, Todo } from "../shared/schemas/index.js";
+import hubPackage from "../../package.json" with { type: "json" };
+import { createAuth } from "../auth/index.js";
+import { createServices, writeLayout } from "../bootstrap.js";
+import { ReadsFileSchema } from "../shared/schemas/index.js";
 import { createStore } from "../store/index.js";
-import type { Actor } from "../team/index.js";
+import { edgeLayout } from "../../tests/boot.js";
 import { makeTempDir, removeTempDir } from "../../tests/temp-dir.js";
+import { canRead, canSpeak, createProject, type Actor } from "./index.js";
 
 const dirs: string[] = [];
 
@@ -11,252 +14,384 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => removeTempDir(dir)));
 });
 
-const admin: Actor = { user_id: "usr_admin", display_name: "管理员", is_admin: true, team_id: null };
-
-function planBody(patch: Partial<PlanBody> = {}): PlanBody {
+function actor(partial: Partial<Actor> & Pick<Actor, "user_id">): Actor {
   return {
-    name: "产品发布",
-    description: "发布",
-    final_deadline: Date.parse("2026-11-25T18:00:00.000Z"),
-    required_deliverables: [{ id: "D1", name: "报告", description: "覆盖竞品并含对比" }],
-    optional_deliverables: [],
-    milestones: [
-      { id: "M1", title: "调研", description: "", deadline: Date.parse("2026-11-05T18:00:00.000Z"), deliverable_ids: ["D1"], depends_on: [] },
-      { id: "M2", title: "原型", description: "", deadline: Date.parse("2026-11-10T18:00:00.000Z"), deliverable_ids: [], depends_on: ["M1"] },
-      { id: "M3", title: "数据", description: "", deadline: Date.parse("2026-11-12T18:00:00.000Z"), deliverable_ids: [], depends_on: ["M1"] },
-    ],
-    members: [{ member_id: admin.user_id, role: "评审", takes_tasks: true, notes: "" }],
-    change_note: "",
-    ...patch,
+    display_name: "管理员",
+    is_admin: true,
+    team_id: "tm_one",
+    ...partial,
   };
-}
-
-function todo(id: string, milestoneId: string): Todo {
-  return {
-    id,
-    milestone_id: milestoneId,
-    assignee: admin.user_id,
-    title: id,
-    requirements: "完成",
-    due_at: Date.parse("2026-11-05T12:00:00.000Z"),
-    check_at: Date.parse("2026-11-05T12:00:00.000Z"),
-    status: "open",
-    files: [],
-    history: [],
-  };
-}
-
-async function setup() {
-  const dir = await makeTempDir("plan-");
-  dirs.push(dir);
-  const services = createServices(createStore(dir), { now: () => 1_700_000_000_000 });
-  const created = await services.team.createTeam(admin, "发布", 8);
-  return { ...services, teamId: created.team_id };
 }
 
 describe("project", () => {
-  it("拒绝有环、DDL 违约和未覆盖的必要交付物", async () => {
-    const { project, teamId } = await setup();
-    const cycle = planBody();
-    cycle.milestones[0].depends_on = ["M2"];
-    await expect(project.submitDraft(admin, teamId, cycle)).rejects.toMatchObject({ message: "milestone 依赖存在环" });
-
-    const late = planBody();
-    late.milestones[0].deadline = Date.parse("2026-11-26T18:00:00.000Z");
-    await expect(project.submitDraft(admin, teamId, late)).rejects.toMatchObject({ message: "milestone DDL 晚于最终 DDL" });
-
-    const early = planBody();
-    early.milestones[1].deadline = Date.parse("2026-11-01T18:00:00.000Z");
-    await expect(project.submitDraft(admin, teamId, early)).rejects.toMatchObject({ message: "milestone DDL 早于依赖" });
-
-    const uncovered = planBody();
-    uncovered.milestones[0].deliverable_ids = [];
-    await expect(project.submitDraft(admin, teamId, uncovered)).rejects.toMatchObject({ message: "必要交付物未覆盖" });
+  it("只有管理员可改项目名，按管理员查重，通知全员且不改变初始化版本", async () => {
+    const dir = await makeTempDir("rename-");
+    dirs.push(dir);
+    const store = createStore(dir);
+    await writeLayout(store, edgeLayout);
+    const events: string[][] = [];
+    const project = createProject(store, {
+      publish: (ids, event) => { if (event.type === "project.changed") events.push(ids); },
+      appendSystem: async () => undefined,
+    });
+    const admin = actor({ user_id: "usr_admin" });
+    const { project_id: id } = await project.createProject(admin, "甲", 8);
+    await project.createProject(admin, "乙", 8);
+    await project.addMember(id, { user_id: "usr_b", display_name: "B" });
+    await expect(project.renameProject(actor({ user_id: "usr_b", is_admin: false }), id, "丙")).rejects.toThrow();
+    await expect(project.renameProject(admin, id, "乙")).rejects.toThrow();
+    await expect(project.renameProject(admin, id, "../乙")).rejects.toThrow();
+    await project.renameProject(admin, id, "丙");
+    expect(events.at(-1)).toEqual(["usr_admin", "usr_b"]);
+    expect((await project.getProject(id))?.name).toBe("丙");
+    expect((await store.readHubConfig()).hub_version).toBe(hubPackage.version);
   });
 
-  it("确认生成递增的正式版本，推进表冲突、保留 TODO、原地修改，全部完成后待验收", async () => {
-    const { project, message, team, teamId } = await setup();
-    const first = await project.submitDraft(admin, teamId, planBody());
-    const stale = await project.submitDraft(admin, teamId, planBody({ change_note: "改了说明" }));
-    const v1 = await project.confirmDraft(admin, teamId, first.draft_id);
-    expect(v1.version).toBe(1);
-    await expect(project.confirmDraft(admin, teamId, stale.draft_id)).rejects.toMatchObject({ message: "计划书草稿已过期" });
-    expect((await team.listFor(admin))[0].team.status).toBe("进行中");
-    const v2 = await project.confirmDraft(admin, teamId, (await project.submitDraft(admin, teamId, planBody({ change_note: "v2" }))).draft_id);
-    expect(v2.version).toBe(2);
-
-    const states = { M1: "active" as const, M2: "pending" as const, M3: "pending" as const };
-    await expect(project.putProgress(admin, teamId, {
-      base_version: 0,
-      trigger: "new_plan",
-      milestone_states: states,
-      todos: [],
-    })).rejects.toMatchObject({ message: "可启动 milestone 没有 TODO" });
-    const progress = await project.putProgress(admin, teamId, {
-      base_version: "0",
-      team_id: teamId,
-      trigger: "new_plan",
-      milestone_states: states,
-      todos: [{
-        id: "T1",
-        milestone_id: "M1",
-        assignee: admin.user_id,
-        title: "T1",
-        due_at: Date.parse("2026-11-05T12:00:00.000Z"),
-        status: "open",
-        note: "多余字段",
-        files: [{ file_id: "f_1", name: "a.txt" }],
-      }],
+  it("群聊与两类 manager 私聊的参与方、只读可见者和发言权", async () => {
+    const dir = await makeTempDir("project-");
+    dirs.push(dir);
+    const store = createStore(dir);
+    const systems: { conversationId: string; text: string }[] = [];
+    const project = createProject(store, {
+      now: () => 1_700_000_000_000,
+      publish: () => undefined,
+      appendSystem: async (conversationId, text) => {
+        systems.push({ conversationId, text });
+      },
     });
-    const kept = progress.todos[0];
-    expect(progress.version).toBe(1);
-    expect(kept.files).toEqual(["f_1"]);
-    expect(kept.requirements).toBe("");
-    expect(kept.check_at).toBe(kept.due_at);
-    expect(kept.history).toEqual([]);
-    expect(progress).not.toHaveProperty("basis_states");
-    await expect(project.putProgress(admin, teamId, {
-      base_version: 0,
-      trigger: "new_plan",
-      milestone_states: states,
-      todos: [kept],
-    })).rejects.toMatchObject({ code: "version_conflict" });
+    const admin = actor({ user_id: "usr_admin" });
+    const created = await project.createProject(admin, "发布", 8);
+    const visible = await project.listFor(admin);
+    const convs = visible[0].conversations;
+    const group = convs.find((item) => item.type === "group");
+    const ownDm = convs.find((item) => item.type === "manager_dm");
+    expect(group?.participants).toEqual([
+      { kind: "member", member_id: "usr_admin" },
+      { kind: "manager", member_id: null },
+    ]);
+    expect(group?.readonly_viewers).toEqual([]);
+    expect(ownDm?.readonly_viewers).toEqual([]);
+    expect(canSpeak(admin, group!, "member")).toBe(true);
+    expect(canSpeak(admin, group!, "manager")).toBe(false);
 
-    const changed = { ...kept, title: "被改掉" };
-    await expect(project.putProgress(admin, teamId, {
-      base_version: 1,
-      trigger: "milestone_done",
-      milestone_states: { M1: "done", M2: "active", M3: "active" },
-      todos: [changed, todo("T2", "M2"), todo("T3", "M3")],
-    })).rejects.toMatchObject({ message: "已有 TODO 被修改" });
-
-    const next = await project.putProgress(admin, teamId, {
-      base_version: 1,
-      trigger: "milestone_done",
-      milestone_states: { M1: "done", M2: "active", M3: "active" },
-      todos: [kept, todo("T2", "M2"), todo("T3", "M3")],
-    });
-    expect(next.version).toBe(2);
-    expect(next.todos[0]).toEqual(kept);
-
-    const patched = await project.patchTodo(admin, teamId, "T1", { status: "done", note: "汇报完成" });
-    expect(patched.history).toEqual([{
-      at: 1_700_000_000_000,
-      by: "manager",
-      action: "done",
-      note: "汇报完成",
-    }]);
-    const view = await project.get(admin, teamId);
-    expect(view.progress?.version).toBe(2);
-    expect(view.manager_dms).toEqual([{
-      member_id: admin.user_id,
-      conversation_id: (await team.listConversations(teamId)).find((item) => item.type === "manager_dm")?.conversation_id,
-    }]);
-
-    await project.setMilestoneStatus(admin, teamId, "M2", "done");
-    await project.setMilestoneStatus(admin, teamId, "M3", "done");
-    const done = await project.setMilestoneStatus(admin, teamId, "M1", "done");
-    expect(done.version).toBe(2);
-    expect((await team.listFor(admin))[0].team.status).toBe("待验收");
-    const conversations = await team.listConversations(teamId);
-    const dm = conversations.find((item) => item.type === "manager_dm");
-    const group = conversations.find((item) => item.type === "group");
-    const dmMessages = await message.list(admin, dm!.conversation_id, 0, 20);
-    const groupMessages = await message.list(admin, group!.conversation_id, 0, 20);
-    expect(dmMessages.some((item) => item.kind === "plan_confirm")).toBe(true);
-    expect(groupMessages.some((item) => item.text === "计划书 v1 已生效，项目正式启动")).toBe(true);
-    expect(dmMessages.some((item) => item.text === "全部 milestone 已完成，请管理员验收")).toBe(true);
+    await project.addMember(created.project_id, { user_id: "usr_b", display_name: "B" });
+    expect(systems).toEqual([{ conversationId: group!.conversation_id, text: "B 已加入项目" }]);
+    const member = actor({ user_id: "usr_b", display_name: "B", is_admin: false, team_id: "tm_one" });
+    const memberView = await project.listFor(member);
+    const memberDm = memberView[0].conversations.find((item) => item.type === "manager_dm");
+    const adminView = await project.listFor(admin);
+    const adminDm = adminView[0].conversations.find((item) => item.conversation_id === memberDm?.conversation_id);
+    expect(memberDm?.participants).toEqual([
+      { kind: "member", member_id: "usr_b" },
+      { kind: "manager", member_id: null },
+    ]);
+    expect(memberDm?.readonly_viewers).toEqual(["usr_admin"]);
+    const self = memberView[0].conversations.find((item) => item.type === "avatar_dm");
+    expect(self?.participants).toEqual([
+      { kind: "member", member_id: "usr_b" },
+      { kind: "avatar", member_id: "usr_b" },
+    ]);
+    expect(self?.readonly_viewers).toEqual([]);
+    expect(canSpeak(member, self!, "member")).toBe(true);
+    expect(adminView[0].conversations.some((item) => item.conversation_id === self?.conversation_id)).toBe(false);
+    expect(canRead(admin, adminDm!)).toBe(true);
+    expect(canSpeak(admin, adminDm!, "member")).toBe(false);
+    expect(canSpeak(member, memberDm!, "member")).toBe(true);
+    expect(memberView[0].conversations.some((item) => item.conversation_id === ownDm!.conversation_id)).toBe(false);
   });
 
-  it("任务书版本按实质变更递增，支持标题要求修改、按人回执与手动重生成", async () => {
-    const { project, team, teamId } = await setup();
-    await team.addMember(teamId, { user_id: "usr_b", display_name: "成员B" });
-    const member: Actor = { user_id: "usr_b", display_name: "成员B", is_admin: false, team_id: teamId };
+  it("邀请码只能用一次", async () => {
+    const dir = await makeTempDir("invite-");
+    dirs.push(dir);
+    const store = createStore(dir);
+    await writeLayout(store, edgeLayout);
+    const auth = createAuth(store, { now: () => 1_700_000_000_000 });
+    const { code } = await auth.issueInviteCode("tm_once", "B");
+    const joined = await auth.redeemInviteCode(code);
+    expect(joined.user.display_name).toBe("B");
+    expect(joined.user.is_admin).toBe(false);
+    expect(joined.team_id).toBe("tm_once");
+    await expect(auth.redeemInviteCode(code)).rejects.toMatchObject({ code: "code_used" });
+  });
 
-    const draft = await project.submitDraft(admin, teamId, planBody({
-      members: [
-        { member_id: admin.user_id, role: "评审", takes_tasks: true, notes: "" },
-        { member_id: member.user_id, role: "执行", takes_tasks: true, notes: "" },
-      ],
-    }));
-    await project.confirmDraft(admin, teamId, draft.draft_id);
+  it("member_dm 只有双方可见，退出和移除会吊销 token 且历史消息仍在", async () => {
+    const dir = await makeTempDir("life-");
+    dirs.push(dir);
+    const store = createStore(dir);
+    await writeLayout(store, edgeLayout);
+    const { auth, team, project, message } = createServices(store, { now: () => 1_700_000_000_000 });
+    const adminIssued = await auth.redeemBindCode((await auth.createAdmin("管理员")).code);
+    const admin = { ...adminIssued.user, ...(await team.create(await auth.resolveIdentity(adminIssued.access_token), "项目组")) };
+    const created = await project.createProject(admin, "发布", 8);
+    const joinedB = await team.join((await team.invite(admin, admin.team_id, "B")).code);
+    await project.addMember(created.project_id, joinedB.user);
+    const joinedC = await team.join((await team.invite(admin, admin.team_id, "C")).code);
+    await project.addMember(created.project_id, joinedC.user);
+    const memberB = { ...joinedB.user, team_id: admin.team_id };
+    const memberC = { ...joinedC.user, team_id: admin.team_id };
 
-    await project.putProgress(admin, teamId, {
-      base_version: 0,
-      trigger: "new_plan",
-      milestone_states: { M1: "active", M2: "pending", M3: "pending" },
-      todos: [
-        { ...todo("T1", "M1"), assignee: member.user_id, title: "初版任务", requirements: "初版要求" },
-        { ...todo("T2", "M1"), assignee: admin.user_id, title: "管理员任务", requirements: "审核框架" },
-      ],
+    const dm = await project.openConversation(admin, created.project_id, { type: "member_dm", peer: memberB.user_id });
+    expect((await project.openConversation(memberB, created.project_id, { type: "member_dm", peer: admin.user_id })).conversation_id).toBe(dm.conversation_id);
+    expect(dm.participants).toEqual([
+      { kind: "member", member_id: admin.user_id },
+      { kind: "member", member_id: memberB.user_id },
+    ]);
+    expect(dm.readonly_viewers).toEqual([]);
+    expect(dm.participants.some((item) => item.kind === "manager")).toBe(false);
+    await message.append(memberB, dm.conversation_id, { text: "悄悄话" });
+    expect((await message.pending(created.project_id)).map((item) => item.text)).not.toContain("悄悄话");
+    const visibleToC = (await project.listFor(memberC))[0].conversations.some((item) => item.conversation_id === dm.conversation_id);
+    expect(visibleToC).toBe(false);
+    expect((await project.listFor(admin))[0].conversations.some((item) => item.conversation_id === dm.conversation_id)).toBe(true);
+
+    const groupId = (await project.listFor(admin))[0].conversations.find((item) => item.type === "group")?.conversation_id ?? "";
+    await message.append(memberB, groupId, { text: "还在" });
+    await expect(team.remove(admin, admin.team_id, admin.user_id)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(project.removeMember(admin, created.project_id, admin.user_id)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(project.removeMember(memberB, created.project_id, memberC.user_id)).rejects.toMatchObject({ code: "forbidden" });
+
+    await project.removeMember(admin, created.project_id, memberB.user_id);
+    await expect(auth.resolveIdentity(joinedB.access_token)).resolves.toMatchObject({ user_id: memberB.user_id });
+    await expect(project.listFor(memberB)).resolves.toEqual([]);
+    await team.remove(admin, admin.team_id, memberB.user_id);
+    await expect(auth.resolveIdentity(joinedB.access_token)).rejects.toMatchObject({
+      code: "token_revoked",
+      extra: { reason: "member_removed" },
     });
+    const afterRemove = (await project.listFor(admin))[0];
+    expect(afterRemove.project.former_members).toEqual([{ user_id: memberB.user_id, display_name: "B" }]);
+    const groupAfter = afterRemove.conversations.find((item) => item.type === "group");
+    expect(groupAfter?.closed).toBe(false);
+    expect(groupAfter?.participants.some((item) => item.member_id === memberB.user_id)).toBe(false);
+    const closedDm = afterRemove.conversations.find((item) => item.conversation_id === dm.conversation_id);
+    expect(closedDm?.closed).toBe(true);
+    expect(closedDm?.participants).toEqual([
+      { kind: "member", member_id: admin.user_id },
+      { kind: "member", member_id: memberB.user_id },
+    ]);
+    expect(canSpeak(admin, closedDm!, "member")).toBe(false);
+    await expect(message.append(admin, dm.conversation_id, { text: "还想说" })).rejects.toMatchObject({ code: "forbidden" });
+    const closedMgr = afterRemove.conversations.find((item) => item.type === "manager_dm" && item.participants.some((part) => part.member_id === memberB.user_id));
+    expect(closedMgr?.closed).toBe(true);
+    expect(closedMgr?.participants).toEqual([
+      { kind: "member", member_id: memberB.user_id },
+      { kind: "manager", member_id: null },
+    ]);
+    await expect(message.append(admin, closedMgr!.conversation_id, { text: "回复", as: "manager" })).rejects.toMatchObject({ code: "forbidden" });
+    const removed = (await message.list(admin, groupId, 0, 20)).map((item) => item.text);
+    expect(removed).toContain("还在");
+    expect(removed).toContain("B 已被移除");
 
-    const memberPending1 = await project.pendingBriefs(teamId, member.user_id);
-    expect(memberPending1).toMatchObject([{ todo_id: "T1", rev: 1, reason: "assigned", title: "初版任务", requirements: "初版要求" }]);
-    const adminPending1 = await project.pendingBriefs(teamId, admin.user_id);
-    expect(adminPending1).toMatchObject([{ todo_id: "T2", rev: 1, reason: "assigned", title: "管理员任务" }]);
+    await team.remove(memberC, memberC.team_id, memberC.user_id);
+    await expect(auth.resolveIdentity(joinedC.access_token)).rejects.toMatchObject({ code: "token_revoked" });
+    const left = (await message.list(admin, groupId, 0, 20)).map((item) => item.text);
+    expect(left).toContain("C 已退出团队");
+    expect(left).toContain("还在");
+    const groupLeft = (await project.listFor(admin))[0].conversations.find((item) => item.type === "group");
+    expect(groupLeft?.participants.some((item) => item.member_id === memberC.user_id)).toBe(false);
+  });
 
-    await project.ackBriefs(teamId, member.user_id, { T1: 1 });
-    expect(await project.pendingBriefs(teamId, member.user_id)).toEqual([]);
-    expect(await project.pendingBriefs(teamId, admin.user_id)).toHaveLength(1);
+  it("已读游标只前进，防抖落盘，read.updated 只发给本人", async () => {
+    const dir = await makeTempDir("reads-");
+    dirs.push(dir);
+    const store = createStore(dir);
+    const events: { ids: string[]; type: string; seq?: number }[] = [];
+    const timers: (() => void)[] = [];
+    const project = createProject(store, {
+      publish: (ids, ev) => events.push({ ids, type: ev.type, seq: ev.seq }),
+      appendSystem: async () => undefined,
+      schedule: (fn) => {
+        timers.push(fn);
+        return timers.length;
+      },
+      cancel: (handle) => {
+        timers[Number(handle) - 1] = () => undefined;
+      },
+    });
+    const admin = actor({ user_id: "usr_admin" });
+    const created = await project.createProject(admin, "发布", 8);
+    await project.addMember(created.project_id, { user_id: "usr_b", display_name: "B" });
+    const member = actor({ user_id: "usr_b", display_name: "B", is_admin: false, team_id: "tm_one" });
+    const groupId = (await project.listFor(member))[0].conversations.find((item) => item.type === "group")?.conversation_id ?? "";
+    expect(await project.markRead(member, groupId, 2)).toBe(2);
+    expect(await project.markRead(member, groupId, 4)).toBe(4);
+    expect(await project.markRead(member, groupId, 3)).toBe(4);
+    expect(events.filter((item) => item.type === "read.updated")).toEqual([
+      { ids: ["usr_b"], type: "read.updated", seq: 2 },
+      { ids: ["usr_b"], type: "read.updated", seq: 4 },
+    ]);
+    expect(await store.exists(`projects/${created.project_id}/reads.json`)).toBe(false);
+    timers[0]();
+    timers[1]();
+    await store.withLock(`reads:${created.project_id}`, async () => undefined);
+    const file = await store.readJson(`projects/${created.project_id}/reads.json`, ReadsFileSchema);
+    expect(file.reads.usr_b[groupId]).toBe(4);
+    expect(await project.readSeq("usr_b", groupId)).toBe(4);
+  });
 
-    await project.patchTodo(admin, teamId, "T1", { check_at: Date.parse("2026-11-05T15:00:00.000Z") });
-    expect(await project.pendingBriefs(teamId, member.user_id)).toEqual([]);
+  it("avatar_dm 与 manager_avatar 的参与方和只读可见者，未启用不能以 avatar 发言", async () => {
+    const dir = await makeTempDir("avatar-project-");
+    dirs.push(dir);
+    const store = createStore(dir);
+    const { project, message } = createServices(store, { now: () => 1_700_000_000_000 });
+    const admin = actor({ user_id: "usr_admin" });
+    const created = await project.createProject(admin, "发布", 8);
+    await project.addMember(created.project_id, { user_id: "usr_b", display_name: "B" });
+    await project.addMember(created.project_id, { user_id: "usr_c", display_name: "C" });
+    const memberB = actor({ user_id: "usr_b", display_name: "B", is_admin: false, team_id: "tm_one" });
+    const memberC = actor({ user_id: "usr_c", display_name: "C", is_admin: false, team_id: "tm_one" });
+    const groupId = (await project.listFor(admin))[0].conversations.find((item) => item.type === "group")?.conversation_id ?? "";
 
-    const edited = await project.patchTodo(admin, teamId, "T1", { title: "二版任务", requirements: "增加基准对比" });
-    expect(edited.title).toBe("二版任务");
-    expect(edited.requirements).toBe("增加基准对比");
-    const memberPending2 = await project.pendingBriefs(teamId, member.user_id);
-    expect(memberPending2).toMatchObject([{ todo_id: "T1", rev: 2, reason: "updated", title: "二版任务", requirements: "增加基准对比" }]);
-    await project.ackBriefs(teamId, member.user_id, { T1: 2 });
+    await expect(project.openConversation(admin, created.project_id, { type: "avatar_dm", peer: memberB.user_id })).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(message.append(memberB, groupId, { text: "代答", as: "avatar" })).rejects.toMatchObject({ code: "forbidden" });
+    expect(await project.setAgentEnabled(memberB, created.project_id, true)).toEqual({ enabled: true, changed: true });
+    expect(await project.setAgentEnabled(memberB, created.project_id, true)).toEqual({ enabled: true, changed: false });
+    const notices = (await message.list(admin, groupId, 0, 20)).map((item) => item.text);
+    expect(notices.some((item) => item.includes("avatar"))).toBe(false);
+    expect((await message.pending(created.project_id)).some((item) => item.text.includes("avatar"))).toBe(false);
 
-    await project.patchTodo(admin, teamId, "T1", { status: "submitted" });
-    expect(await project.pendingBriefs(teamId, member.user_id)).toEqual([]);
+    const dm = await project.openConversation(admin, created.project_id, { type: "avatar_dm", peer: memberB.user_id });
+    expect(dm.participants).toEqual([
+      { kind: "member", member_id: admin.user_id },
+      { kind: "avatar", member_id: memberB.user_id },
+    ]);
+    expect(dm.readonly_viewers).toEqual([memberB.user_id]);
+    expect(canRead(memberB, dm)).toBe(true);
+    expect(canSpeak(memberB, dm, "member")).toBe(false);
+    expect(canSpeak(admin, dm, "member")).toBe(true);
+    expect((await project.listFor(memberC))[0].conversations.some((item) => item.conversation_id === dm.conversation_id)).toBe(false);
+    await expect(project.openConversation(memberB, created.project_id, { type: "avatar_dm", peer: memberB.user_id })).rejects.toMatchObject({ code: "invalid_request" });
 
-    await project.patchTodo(admin, teamId, "T1", { status: "rejected", note: "缺少消融实验" });
-    expect(await project.pendingBriefs(teamId, member.user_id)).toMatchObject([{ todo_id: "T1", rev: 3, reason: "rejected" }]);
-    await project.ackBriefs(teamId, member.user_id, { T1: 3 });
+    const asked = await project.openConversation(admin, created.project_id, { type: "manager_avatar", peer: memberB.user_id });
+    expect(asked.participants).toEqual([
+      { kind: "manager", member_id: null },
+      { kind: "avatar", member_id: memberB.user_id },
+    ]);
+    expect(asked.readonly_viewers).toEqual([admin.user_id, memberB.user_id]);
+    expect(canRead(admin, asked)).toBe(true);
+    expect(canSpeak(admin, asked, "member")).toBe(false);
+    expect(canRead(memberB, asked)).toBe(true);
+    expect((await project.listFor(memberC))[0].conversations.some((item) => item.conversation_id === asked.conversation_id)).toBe(false);
+    await expect(project.openConversation(memberC, created.project_id, { type: "manager_avatar", peer: memberB.user_id })).rejects.toMatchObject({ code: "forbidden" });
+    expect((await project.openConversation(admin, created.project_id, { type: "manager_avatar", peer: memberB.user_id })).conversation_id).toBe(asked.conversation_id);
+  });
 
-    await expect(project.requestBrief(member, teamId, "T1")).rejects.toMatchObject({ message: "avatar 未开启" });
-    await team.setAgentEnabled(member, teamId, true);
-    const manual = await project.requestBrief(member, teamId, "T1");
-    expect(manual).toEqual({ todo_id: "T1", rev: 4 });
-    expect(await project.pendingBriefs(teamId, member.user_id)).toMatchObject([{ todo_id: "T1", rev: 4, reason: "manual" }]);
+  it("双方互问 avatar 是两个会话", async () => {
+    const dir = await makeTempDir("avatar-pair-");
+    dirs.push(dir);
+    const { project } = createServices(createStore(dir), { now: () => 1_700_000_000_000 });
+    const admin = actor({ user_id: "usr_admin", display_name: "管理员" });
+    const created = await project.createProject(admin, "发布", 8);
+    await project.addMember(created.project_id, { user_id: "usr_b", display_name: "张三" });
+    await project.addMember(created.project_id, { user_id: "usr_c", display_name: "李四" });
+    const member = actor({ user_id: "usr_b", display_name: "张三", is_admin: false, team_id: "tm_one" });
+    const other = actor({ user_id: "usr_c", display_name: "李四", is_admin: false, team_id: "tm_one" });
+    await project.setAgentEnabled(member, created.project_id, true);
+    await project.setAgentEnabled(other, created.project_id, true);
 
-    await expect(project.requestBrief(member, teamId, "T2")).rejects.toMatchObject({ code: "forbidden" });
+    const adminAsks = await project.openConversation(admin, created.project_id, { type: "avatar_dm", peer: member.user_id });
+    const memberAsks = await project.openConversation(member, created.project_id, { type: "avatar_dm", peer: other.user_id });
+    expect(memberAsks.conversation_id).not.toBe(adminAsks.conversation_id);
+    expect(adminAsks.participants).toEqual([
+      { kind: "member", member_id: admin.user_id },
+      { kind: "avatar", member_id: member.user_id },
+    ]);
+    expect(adminAsks.readonly_viewers).toEqual([member.user_id]);
+    expect(memberAsks.participants).toEqual([
+      { kind: "member", member_id: member.user_id },
+      { kind: "avatar", member_id: other.user_id },
+    ]);
+    expect(memberAsks.readonly_viewers).toEqual([other.user_id]);
+    expect((await project.openConversation(member, created.project_id, { type: "avatar_dm", peer: other.user_id })).conversation_id).toBe(memberAsks.conversation_id);
+    expect(canRead(member, adminAsks)).toBe(true);
+    expect(canSpeak(member, adminAsks, "member")).toBe(false);
+    expect(canSpeak(member, memberAsks, "member")).toBe(true);
+  });
 
-    await project.patchTodo(admin, teamId, "T1", { assignee: admin.user_id });
-    expect(await project.pendingBriefs(teamId, member.user_id)).toEqual([]);
-    const adminPendingAfterReassign = await project.pendingBriefs(teamId, admin.user_id);
-    expect(adminPendingAfterReassign.find((item) => item.todo_id === "T1")).toMatchObject({ todo_id: "T1", rev: 5, reason: "assigned" });
+  it("当前成员的显示名不能重复", async () => {
+    const dir = await makeTempDir("name-");
+    dirs.push(dir);
+    const project = createProject(createStore(dir), {
+      now: () => 1_700_000_000_000,
+      publish: () => undefined,
+      appendSystem: async () => undefined,
+    });
+    const admin = actor({ user_id: "usr_admin" });
+    const created = await project.createProject(admin, "发布", 8);
+    await expect(project.addMember(created.project_id, { user_id: "usr_c", display_name: "管理员" })).rejects.toMatchObject({ message: "成员名称已存在" });
+    await project.addMember(created.project_id, { user_id: "usr_b", display_name: "B" });
+    await expect(project.addMember(created.project_id, { user_id: "usr_c", display_name: "B" })).rejects.toMatchObject({ message: "成员名称已存在" });
+    await project.addMember(created.project_id, { user_id: "usr_d", display_name: "D" });
+    await expect(project.renameMember(admin, created.project_id, "usr_b", "D")).rejects.toMatchObject({ message: "成员名称已存在" });
+    await expect(project.renameMember(actor({ user_id: "usr_b", is_admin: false, team_id: "tm_one" }), created.project_id, "usr_d", "E")).rejects.toMatchObject({ code: "forbidden" });
+    expect(await project.renameMember(admin, created.project_id, "usr_b", "乙")).toBe("乙");
+    expect(await project.renameMember(admin, created.project_id, admin.user_id, "甲")).toBe("甲");
+    const named = (await project.listFor(admin))[0].project.members.map((item) => item.display_name);
+    expect(named).toEqual(["甲", "乙", "D"]);
+  });
 
-    await team.setAgentEnabled(admin, teamId, true);
-    await project.patchTodo(admin, teamId, "T1", { status: "done", note: "验收通过" });
-    await expect(project.requestBrief(admin, teamId, "T1")).rejects.toMatchObject({ message: "当前 TODO 状态无需生成任务书" });
+  it("同一管理员不能有重名 项目，删除项目保留团队身份，删除管理员吊销凭证", async () => {
+    const dir = await makeTempDir("drop-");
+    dirs.push(dir);
+    const store = createStore(dir);
+    await writeLayout(store, edgeLayout);
+    const { auth, project, team } = createServices(store, { now: () => 1_700_000_000_000 });
+    const issued = await auth.redeemBindCode((await auth.createAdmin("林舟")).code);
+    const admin = { ...issued.user, ...(await team.create(await auth.resolveIdentity(issued.access_token), "研发")) };
+    const created = await project.createProject(admin, "发布", 8);
+    await expect(project.createProject(admin, "发布", 8)).rejects.toMatchObject({ message: "项目名称已存在" });
+    const other = await auth.redeemBindCode((await auth.createAdmin("钱越")).code);
+    const otherAdmin = { ...other.user, ...(await team.create(await auth.resolveIdentity(other.access_token), "研发")) };
+    await project.createProject(otherAdmin, "发布", 8);
+    const joined = await auth.redeemInviteCode((await auth.issueInviteCode(admin.team_id, "乙")).code);
+    await project.addMember(created.project_id, joined.user);
+    await project.deleteProject(admin, created.project_id);
+    await expect(auth.resolveIdentity(joined.access_token)).resolves.toMatchObject({ team_id: admin.team_id });
+    await expect(auth.resolveIdentity(issued.access_token)).resolves.toMatchObject({ user_id: admin.user_id });
+    expect(await store.listDir("projects")).toHaveLength(1);
+    await auth.removeAdmin("林舟");
+    expect(await store.listDir("projects")).toHaveLength(1);
+    await expect(auth.resolveIdentity(issued.access_token)).rejects.toMatchObject({ extra: { reason: "admin_deleted" } });
+  });
 
-    await expect(project.patchTodo(admin, teamId, "T2", { requirements: "约".repeat(201) })).rejects.toMatchObject({ code: "invalid_request" });
-    await expect(project.patchTodo(admin, teamId, "T2", { requirements: "r".repeat(401) })).rejects.toMatchObject({ code: "invalid_request" });
-    const bounded = await project.patchTodo(admin, teamId, "T2", { requirements: "约".repeat(200) });
-    expect(bounded.requirements.length).toBe(200);
-    await expect(project.submitDraft(admin, teamId, planBody({
-      required_deliverables: [{ id: "D1", name: "报告", description: "详".repeat(201) }],
-    }))).rejects.toMatchObject({ code: "invalid_request" });
-    await expect(project.submitDraft(admin, teamId, planBody({
-      optional_deliverables: [{ id: "D2", name: "附录", description: "d".repeat(401) }],
-    }))).rejects.toMatchObject({ code: "invalid_request" });
-    const okDraft = await project.submitDraft(admin, teamId, planBody({
-      required_deliverables: [{ id: "D1", name: "报告", description: "详".repeat(200) }],
-    }));
-    expect(okDraft.required_deliverables[0].description.length).toBe(200);
-    await project.setMilestoneStatus(admin, teamId, "M1", "done");
-    await expect(project.putProgress(admin, teamId, {
-      base_version: 1,
-      trigger: "milestone_done",
-      milestone_states: { M1: "done", M2: "active", M3: "pending" },
-      todos: [
-        ...(await project.get(admin, teamId)).progress!.todos,
-        { ...todo("T3", "M2"), assignee: member.user_id, title: "过长需求", requirements: "约".repeat(201) },
-      ],
-    })).rejects.toMatchObject({ code: "invalid_request" });
+  it("project 默认英文语言并支持中文，agent 状态变更向全队成员广播且仅向主人暴露错误详情", async () => {
+    const dir = await makeTempDir("lang-status-");
+    dirs.push(dir);
+    const store = createStore(dir);
+    await writeLayout(store, edgeLayout);
+    const events: Array<{ to: string[]; ev: unknown }> = [];
+    const project = createProject(store, {
+      publish: (userIds, ev) => events.push({ to: [...userIds], ev }),
+      appendSystem: async () => undefined,
+    });
+    const admin = actor({ user_id: "usr_admin" });
+    const enProject = await project.createProject(admin, "Alpha", 0);
+    expect(enProject.language).toBe("en");
+    const zhProject = await project.createProject(admin, "中文队", 8, "zh-CN");
+    expect(zhProject.language).toBe("zh-CN");
+
+    await project.addMember(enProject.project_id, { user_id: "usr_b", display_name: "B" });
+    events.length = 0;
+    await project.reportAgentStatus({
+      project_id: enProject.project_id,
+      agent_type: "manager",
+      owner_id: "usr_admin",
+      status: "running",
+      error: "secret-detail",
+      next_wake_at: "2026-05-01 10:00:00",
+    });
+    expect(project.getManagerStatus(enProject.project_id)).toBe("running");
+    expect(events).toEqual([{
+      to: ["usr_admin"],
+      ev: {
+        type: "agent.changed",
+        project_id: enProject.project_id,
+        agent_type: "manager",
+        user_id: "usr_admin",
+        status: "running",
+        error: "secret-detail",
+        next_wake_at: "2026-05-01 10:00:00",
+      },
+    }]);
   });
 });

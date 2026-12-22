@@ -1,32 +1,25 @@
+import { useLayout, CHAT_DEFAULT_W } from "./useLayout";
+import { useConfirmation } from "./useConfirmation";
+import { useProjectData } from "./useProjectData";
+import { resourceKey } from "./resources";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   answerCard,
-  bindHub,
   confirmPlan,
-  createTeam,
+  deleteProject,
   deleteTeam,
   errorMessage,
-  FILE_LIMIT,
-  getProject,
   getState,
-  inviteMember,
-  joinTeam,
-  leaveTeam,
-  loadAllMessages,
-  loginLink,
   markRead,
   openConversation,
-  removeInvite,
-  removeMember,
-  renameMember,
+  renameProject,
   retryManager,
   sendMessage,
   setAvatar,
   setManager,
   testAvatar,
   testManager,
-  unregisterTeam,
-  uploadFile,
+  reportUpload,
 } from "./api";
 import { BoardPane, type BoardHandle, type MainTab } from "./components/BoardPane";
 import { ChatDock } from "./components/ChatDock";
@@ -36,57 +29,23 @@ import { ErrorBar } from "./components/ErrorBar";
 import { GuideModal } from "./components/GuideModal";
 import { Mask } from "./components/Mask";
 import { Sidebar } from "./components/Sidebar";
-import { TeamsSheet, type TeamsHandle } from "./components/TeamsSheet";
+import type { Directory } from "./types";
+import { DirectorySheet, type SheetTab, type DirectoryHandle } from "./components/DirectorySheet";
 import { Tooltip } from "./components/Tooltip";
 import {
   isAdmin,
-  isSelfAvatar,
   mentionsIn,
-  normalizeTeam,
-  teamActionCount,
-  teamChatUnread,
-  teamPath,
+  normalizeProject,
+  projectActionCount,
+  projectChatUnread,
+  projectPath,
   unread,
   type GuideKind,
 } from "./derive";
 import { useI18n, type TranslateFn } from "./i18n";
-import type { AnswerItem, Conversation, HubInfo, Message, ProjectView, Team } from "./types";
+import type { AnswerItem, Conversation, HubInfo, Message, Project } from "./types";
 
 const GUIDE_STORAGE_KEY = "crabteam_guide_muted";
-const SIDE_COLLAPSED_STORAGE_KEY = "crabteam_side_collapsed";
-const CHAT_WIDTH_STORAGE_KEY = "crabteam_chat_width";
-const CHAT_DEFAULT_W = 396;
-const CHAT_MIN_W = 320;
-const CHAT_MAX_W = 780;
-const BOARD_MIN_W = 420;
-
-function loadSideCollapsed(): boolean {
-  try {
-    return window.localStorage.getItem(SIDE_COLLAPSED_STORAGE_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function loadChatWidth(): number {
-  try {
-    const raw = Number(window.localStorage.getItem(CHAT_WIDTH_STORAGE_KEY));
-    return Number.isFinite(raw) && raw >= CHAT_MIN_W ? Math.round(raw) : CHAT_DEFAULT_W;
-  } catch {
-    return CHAT_DEFAULT_W;
-  }
-}
-
-function clampChatBounds(target: number, collapsed: boolean): { width: number; min: number; max: number } {
-  const sideW = collapsed ? 0 : window.innerWidth <= 1024 ? 216 : 248;
-  const max = Math.max(CHAT_MIN_W, Math.min(CHAT_MAX_W, Math.floor(window.innerWidth - sideW - BOARD_MIN_W)));
-  return {
-    width: Math.max(CHAT_MIN_W, Math.min(max, Math.round(target))),
-    min: CHAT_MIN_W,
-    max,
-  };
-}
-
 function loadMutedGuides(): Record<string, boolean> {
   try {
     const raw = window.localStorage.getItem(GUIDE_STORAGE_KEY);
@@ -111,57 +70,39 @@ function reasonText(reason: string | undefined, t: TranslateFn): string {
   return "";
 }
 
-function convCacheSig(conv: Conversation): string {
-  return `${conv.last_seq || 0}:${conv.local_unread || 0}:${conv.open_cards || 0}`;
-}
-
 export function App() {
-  const { locale, t } = useI18n();
-  const [teams, setTeams] = useState<Team[]>([]);
+  const { locale, notify, t } = useI18n();
+  const [directories, setDirectories] = useState<Directory[]>([]);
+  const selectedDirectory = useRef("");
+  const [projects, setProjects] = useState<Project[]>([]);
   const [hubs, setHubs] = useState<HubInfo[]>([]);
-  const [teamId, setTeamId] = useState("");
+  const [projectId, setProjectId] = useState("");
   const [convId, setConvId] = useState("");
   const [mainTab, setMainTab] = useState<MainTab>("todos");
   const [projectVersion, setProjectVersion] = useState(0);
   const [messages, setMessages] = useState<Message[]>([]);
-  const [messagesByConv, setMessagesByConv] = useState<Record<string, Message[]>>({});
-  const [projectsByTeam, setProjectsByTeam] = useState<Record<string, ProjectView>>({});
-  const [projectsLoaded, setProjectsLoaded] = useState<Record<string, boolean>>({});
+  const { messagesByConv, overviewsByProject, overviewsLoaded, refreshOverview, loadConversation,
+    syncBackgroundData, ensureProjectMessages, invalidate } = useProjectData();
   const [stick, setStick] = useState(true);
   const [error, setError] = useState("");
-  const [sheet, setSheet] = useState<{ key: number; tab?: "join" | "create"; hubId?: string } | null>(null);
-  const [confirmText, setConfirmText] = useState("");
-  const [confirmOpen, setConfirmOpen] = useState(false);
-  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [sheet, setSheet] = useState<{ key: number; tab: SheetTab; teamKey?: string } | null>(null);
+  const { confirmText, deleteTarget, confirmOpen, confirmBusy, ask, closeConfirm, accept } = useConfirmation();
   const [guide, setGuide] = useState<{ kind: GuideKind; job: () => void } | null>(null);
   const [railOn, setRailOn] = useState(false);
   const [jump, setJump] = useState<{ seq: number; n: number } | null>(null);
   const [revision, setRevision] = useState(0);
   const [boot, setBoot] = useState(true);
   const [navWait, setNavWait] = useState(false);
-  const [sideCollapsed, setSideCollapsed] = useState<boolean>(loadSideCollapsed);
-  const chatPreferredRef = useRef<number>(loadChatWidth());
-  const [chatLayout, setChatLayout] = useState(() => clampChatBounds(chatPreferredRef.current, sideCollapsed));
-  const [chatSnapping, setChatSnapping] = useState(false);
-  const [chatDragging, setChatDragging] = useState(false);
-  const [layoutTick, setLayoutTick] = useState(0);
-
-  const teamsRef = useRef<Team[]>([]);
-  const sideCollapsedRef = useRef(sideCollapsed);
-  sideCollapsedRef.current = sideCollapsed;
-  const chatSnapTimerRef = useRef(0);
-  const sideTickTimerRef = useRef(0);
-  const dragRef = useRef<{ id: number; startX: number; startW: number } | null>(null);
-  const messagesByConvRef = useRef<Record<string, Message[]>>({});
-  const convSigRef = useRef<Record<string, string>>({});
+  const { sideCollapsed, chatLayout, chatSnapping, chatDragging, setChatDragging, layoutTick,
+    toggleSideCollapsed, applyChatWidth, dragRef } = useLayout();
+  const projectsRef = useRef<Project[]>([]);
   const mutedGuidesRef = useRef<Record<string, boolean>>(loadMutedGuides());
-  const view = useRef({ teamId: "", convId: "", stick: true });
+  const view = useRef({ projectId: "", convId: "", stick: true });
   const loadedSeqRef = useRef(0);
   const queueRef = useRef(Promise.resolve());
-  const pending = useRef<(() => Promise<void> | void) | null>(null);
   const composer = useRef<ComposerHandle>(null);
   const boardRef = useRef<BoardHandle>(null);
-  const teamsSheetRef = useRef<TeamsHandle>(null);
+  const directorySheetRef = useRef<DirectoryHandle>(null);
   const refreshRef = useRef<(reload: boolean) => Promise<void>>(async () => {});
   const tRef = useRef(t);
   const localeRef = useRef(locale);
@@ -182,104 +123,48 @@ export function App() {
     return enqueue(job).catch(show);
   }
 
-  function storeConvMessages(cid: string, list: Message[], sig?: string) {
-    messagesByConvRef.current = { ...messagesByConvRef.current, [cid]: list };
-    if (sig !== undefined) convSigRef.current[cid] = sig;
-    setMessagesByConv(messagesByConvRef.current);
-  }
-
-  async function refreshProjectForTeam(tid: string): Promise<ProjectView | null> {
-    if (!tid) return null;
-    const proj = await getProject(tid);
-    setProjectsByTeam((prev) => ({ ...prev, [tid]: proj }));
-    setProjectsLoaded((prev) => (prev[tid] ? prev : { ...prev, [tid]: true }));
-    return proj;
-  }
-
-  async function syncBackgroundData(list: Team[], activeTeamId: string) {
-    await Promise.allSettled(list.map(async (tm) => {
-      const proj = await getProject(tm.team_id);
-      setProjectsByTeam((prev) => ({ ...prev, [tm.team_id]: proj }));
-      setProjectsLoaded((prev) => (prev[tm.team_id] ? prev : { ...prev, [tm.team_id]: true }));
-    }));
-
-    const tasks: Promise<void>[] = [];
-    for (const tm of list) {
-      const isSelected = tm.team_id === activeTeamId;
-      for (const c of tm.conversations || []) {
-        const canHoldCards = !c.readonly && !c.closed && (c.type === "group" || c.type === "manager_dm" || isSelfAvatar(tm, c));
-        const hasHistory = (c.last_seq || 0) > 0 || (c.local_unread || 0) > 0 || c.type === "manager_dm" || isSelfAvatar(tm, c);
-        if (!canHoldCards && !(isSelected && hasHistory)) continue;
-        const sig = convCacheSig(c);
-        if (convSigRef.current[c.conversation_id] === sig && messagesByConvRef.current[c.conversation_id]) continue;
-        tasks.push(
-          loadAllMessages(tm.team_id, c.conversation_id).then((msgs) => {
-            storeConvMessages(c.conversation_id, msgs, sig);
-          }).catch(() => undefined),
-        );
-      }
-    }
-    if (tasks.length) await Promise.allSettled(tasks);
-  }
-
-  async function ensureTeamMessages(tm: Team): Promise<Record<string, Message[]>> {
-    const tasks: Promise<void>[] = [];
-    for (const c of tm.conversations || []) {
-      if ((c.last_seq || 0) <= 0 && (c.local_unread || 0) <= 0 && c.type !== "manager_dm" && !isSelfAvatar(tm, c)) continue;
-      const sig = convCacheSig(c);
-      if (convSigRef.current[c.conversation_id] === sig && messagesByConvRef.current[c.conversation_id]) continue;
-      tasks.push(
-        loadAllMessages(tm.team_id, c.conversation_id).then((msgs) => {
-          storeConvMessages(c.conversation_id, msgs, sig);
-        }).catch(() => undefined),
-      );
-    }
-    if (tasks.length) await Promise.allSettled(tasks);
-    return messagesByConvRef.current;
-  }
-
   function setStickTo(value: boolean) {
     if (view.current.stick === value) return;
     view.current.stick = value;
     setStick(value);
     if (value) {
-      const tid = view.current.teamId;
+      const tid = view.current.projectId;
       const cid = view.current.convId;
-      const current = (teamsRef.current.find((item) => item.team_id === tid)?.conversations || [])
-        .find((item) => item.conversation_id === cid);
+      const current = (projectsRef.current.find((item) => item.projectKey === tid)?.conversations || [])
+        .find((item) => item.conversationKey === cid);
       if (tid && cid && current && unread(current) > 0) {
         void enqueue(async () => {
-          if (!view.current.stick || view.current.teamId !== tid || view.current.convId !== cid) return;
+          if (!view.current.stick || view.current.projectId !== tid || view.current.convId !== cid) return;
           await loadMessages();
         }).catch(show);
       }
     }
   }
 
-  function replaceTeams(next: Team[]) {
-    teamsRef.current = next;
-    setTeams(next);
+  function replaceProjects(next: Project[]) {
+    projectsRef.current = next;
+    setProjects(next);
   }
 
   function patchRead(tid: string, cid: string, seq: number) {
-    replaceTeams(teamsRef.current.map((team) => team.team_id !== tid ? team : {
-      ...team,
-      conversations: (team.conversations || []).map((conv) => (
-        conv.conversation_id === cid ? { ...conv, read_seq: Math.max(conv.read_seq || 0, seq), local_unread: 0 } : conv
+    replaceProjects(projectsRef.current.map((project) => project.projectKey !== tid ? project : {
+      ...project,
+      conversations: (project.conversations || []).map((conv) => (
+        conv.conversationKey === cid ? { ...conv, read_seq: Math.max(conv.read_seq || 0, seq), local_unread: 0 } : conv
       )),
     }));
   }
 
   function adopt(tid: string, conv: Conversation) {
-    replaceTeams(teamsRef.current.map((team) => {
-      if (team.team_id !== tid) return team;
-      if ((team.conversations || []).some((item) => item.conversation_id === conv.conversation_id)) return team;
-      return { ...team, conversations: (team.conversations || []).concat(conv) };
+    replaceProjects(projectsRef.current.map((project) => {
+      if (project.projectKey !== tid) return project;
+      if ((project.conversations || []).some((item) => item.conversationKey === conv.conversationKey)) return project;
+      return { ...project, conversations: (project.conversations || []).concat(conv) };
     }));
   }
 
   async function loadMessages(clearWait?: () => void, beforeCommit?: () => void) {
-    const tid = view.current.teamId;
+    const tid = view.current.projectId;
     const cid = view.current.convId;
     if (!tid || !cid) {
       loadedSeqRef.current = 0;
@@ -287,12 +172,11 @@ export function App() {
       clearWait?.();
       return;
     }
-    const all = await loadAllMessages(tid, cid);
-    const tm = teamsRef.current.find((item) => item.team_id === tid);
-    const cv = (tm?.conversations || []).find((item) => item.conversation_id === cid);
+    const tm = projectsRef.current.find((item) => item.projectKey === tid);
+    const cv = (tm?.conversations || []).find((item) => item.conversationKey === cid);
+    const all = await loadConversation(tid, cid, cv);
     beforeCommit?.();
-    storeConvMessages(cid, all, cv ? convCacheSig(cv) : undefined);
-    if (view.current.teamId !== tid || view.current.convId !== cid) return;
+    if (view.current.projectId !== tid || view.current.convId !== cid) return;
     const last = [...all].reverse().find((item) => item.seq > 0);
     loadedSeqRef.current = last ? last.seq : 0;
     setMessages(all);
@@ -312,13 +196,13 @@ export function App() {
   }
 
   async function showConv(tid: string, cid: string, jumpSeq?: number) {
-    const changed = view.current.teamId !== tid || view.current.convId !== cid;
-    view.current.teamId = tid;
+    const changed = view.current.projectId !== tid || view.current.convId !== cid;
+    view.current.projectId = tid;
     view.current.convId = cid;
     view.current.stick = true;
     setStick(true);
     setJump(null);
-    setTeamId(tid);
+    setProjectId(tid);
     setConvId(cid);
     if (changed) setRailOn(false);
     composer.current?.hideMentions();
@@ -335,24 +219,23 @@ export function App() {
     if (jumpSeq !== undefined) jumpTo(jumpSeq);
   }
 
-  function selectTeam(tid: string) {
-    const target = tid || teamsRef.current[0]?.team_id || "";
-    const teamChanged = view.current.teamId !== target;
-    view.current.teamId = target;
+  function selectProject(target: string) {
+    const projectChanged = view.current.projectId !== target;
+    view.current.projectId = target;
     view.current.convId = "";
     view.current.stick = true;
     loadedSeqRef.current = 0;
-    setTeamId(target);
+    setProjectId(target);
     setConvId("");
     setMessages([]);
     setStick(true);
     setJump(null);
     setRailOn(false);
     setMainTab("todos");
-    if (teamChanged) setProjectVersion(0);
+    if (projectChanged) setProjectVersion(0);
     composer.current?.hideMentions();
     setError("");
-    void syncBackgroundData(teamsRef.current, target);
+    void syncBackgroundData(projectsRef.current, target);
   }
 
   function backToChatList() {
@@ -367,22 +250,27 @@ export function App() {
 
   async function refreshState(reload: boolean) {
     const data = await getState();
-    const next = (data.teams || []).map(normalizeTeam);
+    setDirectories(data.teams);
+    const next = data.projects.map(normalizeProject);
     setHubs(data.hubs || []);
-    let tid = view.current.teamId;
+    let tid = view.current.projectId;
     let cid = view.current.convId;
-    if (!next.some((team) => team.team_id === tid)) {
-      tid = next[0]?.team_id || "";
+    if (!next.some((project) => project.projectKey === tid)) {
+      const previous = projectsRef.current.find(row => row.projectKey === tid);
+      const keep = previous?.teamKey || selectedDirectory.current;
+      const active = data.teams.find(d => d.teamKey === keep) || data.teams[0];
+      selectedDirectory.current = active?.teamKey || "";
+      tid = next.find(row => row.teamKey === active?.teamKey)?.projectKey || "";
       cid = "";
       setMainTab("todos");
       setProjectVersion(0);
     }
-    const currentTeam = next.find((item) => item.team_id === tid) || null;
-    if (currentTeam && cid && !(currentTeam.conversations || []).some((conv) => conv.conversation_id === cid)) {
+    const currentProject = next.find((item) => item.projectKey === tid) || null;
+    if (currentProject && cid && !(currentProject.conversations || []).some((conv) => conv.conversationKey === cid)) {
       cid = "";
     }
-    const changed = cid !== view.current.convId || tid !== view.current.teamId;
-    view.current.teamId = tid;
+    const changed = cid !== view.current.convId || tid !== view.current.projectId;
+    view.current.projectId = tid;
     view.current.convId = cid;
     if (changed) {
       loadedSeqRef.current = 0;
@@ -391,8 +279,8 @@ export function App() {
       setJump(null);
       setRailOn(false);
     }
-    replaceTeams(next);
-    setTeamId(tid);
+    replaceProjects(next);
+    setProjectId(tid);
     setConvId(cid);
     setRevision((value) => value + 1);
     void syncBackgroundData(next, tid);
@@ -402,7 +290,7 @@ export function App() {
       if (cid) setNavWait(true);
     }
     try {
-      const active = (currentTeam?.conversations || []).find((conv) => conv.conversation_id === cid);
+      const active = (currentProject?.conversations || []).find((conv) => conv.conversationKey === cid);
       const needSyncActive = Boolean(
         active && ((active.local_unread || 0) > 0 || (active.last_seq || 0) > loadedSeqRef.current),
       );
@@ -430,6 +318,10 @@ export function App() {
         if (connectedOnce) void enqueue(() => refreshRef.current(true)).catch(show);
         connectedOnce = true;
       };
+      es.addEventListener("upload", ev => {
+        const { hub_id, id, received } = JSON.parse((ev as MessageEvent).data);
+        reportUpload(resourceKey(hub_id, id), received);
+      });
       es.addEventListener("state", (ev) => {
         let data: { reason?: string } = {};
         try { data = JSON.parse((ev as MessageEvent).data) as { reason?: string }; } catch { data = {}; }
@@ -440,10 +332,12 @@ export function App() {
         }).catch(show);
       });
       es.addEventListener("message", (ev) => {
-        let data: { conversation_id?: string } = {};
+        let data: { hub_id?: string; conversation_id?: string } = {};
         try { data = JSON.parse((ev as MessageEvent).data) as { conversation_id?: string }; } catch { data = {}; }
-        if (data.conversation_id) delete convSigRef.current[data.conversation_id];
-        void enqueue(() => refreshRef.current(data.conversation_id === view.current.convId)).catch(show);
+        if (!data.hub_id || !data.conversation_id) return;
+        const key = resourceKey(data.hub_id, data.conversation_id);
+        invalidate(key);
+        void enqueue(() => refreshRef.current(key === view.current.convId)).catch(show);
       });
       es.onerror = () => {
         es?.close();
@@ -465,8 +359,7 @@ export function App() {
       if (ev.key !== "Escape" || ev.isComposing) return;
       if (confirmOpen) {
         if (confirmBusy) return;
-        pending.current = null;
-        setConfirmOpen(false);
+        closeConfirm();
         return;
       }
       if (guide) {
@@ -474,8 +367,7 @@ export function App() {
         return;
       }
       if (boardRef.current?.leavePicker()) return;
-      if (teamsSheetRef.current?.leavePop()) return;
-      if (boardRef.current?.leaveRename()) return;
+      if (directorySheetRef.current?.leavePop()) return;
       if (sheet) {
         setSheet(null);
         return;
@@ -493,17 +385,6 @@ export function App() {
     return () => document.removeEventListener("keydown", onKey);
   }, [confirmOpen, confirmBusy, guide, sheet, railOn]);
 
-  function ask(text: string, job: () => Promise<void> | void) {
-    pending.current = job;
-    setConfirmText(text);
-    setConfirmOpen(true);
-  }
-
-  function closeConfirm() {
-    pending.current = null;
-    setConfirmOpen(false);
-  }
-
   function runWithGuide(kind: GuideKind, job: () => void) {
     if (!kind || mutedGuidesRef.current[kind]) {
       job();
@@ -513,147 +394,62 @@ export function App() {
   }
 
   function openBoardTab(id: string, tab: MainTab = "members", version = 0) {
-    if (id && id !== view.current.teamId) {
-      selectTeam(id);
+    if (id && id !== view.current.projectId) {
+      selectProject(id);
     }
     setMainTab(tab);
     if (version) setProjectVersion(version);
     if (sheet) setSheet(null);
   }
 
-  function managerDm(tm: Team | null | undefined) {
+  function managerDm(tm: Project | null | undefined) {
     return (tm?.conversations || []).find((item) => item.type === "manager_dm" && !item.readonly) || null;
   }
 
   async function openPeer(tid: string, kind: string, peer: string) {
     setNavWait(true);
     try {
-      const tm = teamsRef.current.find((item) => item.team_id === tid);
+      const tm = projectsRef.current.find((item) => item.projectKey === tid);
       if (!tm) return;
       if (kind === "manager") {
         const found = (tm.conversations || []).find((item) => item.type === "manager_dm" && !item.readonly);
         if (!found) throw new Error(tRef.current("err.noManagerConv"));
-        await showConv(tm.team_id, found.conversation_id);
+        await showConv(tm.projectKey, found.conversationKey);
         return;
       }
       if ((kind !== "member" && kind !== "avatar") || !peer) return;
-      const opened = await openConversation(tm.team_id, kind === "member" ? "member_dm" : "avatar_dm", peer);
-      adopt(tm.team_id, opened);
-      await showConv(tm.team_id, opened.conversation_id);
+      const opened = await openConversation(tm.projectKey, kind === "member" ? "member_dm" : "avatar_dm", peer);
+      adopt(tm.projectKey, opened);
+      await showConv(tm.projectKey, opened.conversationKey);
     } finally {
       setNavWait(false);
     }
   }
 
-  function applyChatWidth(target: number, opts?: { save?: boolean; snap?: boolean }) {
-    const { save = false, snap = false } = opts || {};
-    const next = clampChatBounds(target, sideCollapsedRef.current);
-    if (snap) {
-      window.clearTimeout(chatSnapTimerRef.current);
-      setChatSnapping(true);
-      chatSnapTimerRef.current = window.setTimeout(() => {
-        setChatSnapping(false);
-        setLayoutTick((v) => v + 1);
-      }, 240);
-    }
-    setChatLayout(next);
-    if (save) {
-      chatPreferredRef.current = next.width;
-      try {
-        window.localStorage.setItem(CHAT_WIDTH_STORAGE_KEY, String(next.width));
-      } catch {
-        void 0;
-      }
-    }
-    return next.width;
-  }
-
-  function toggleSideCollapsed(next: boolean) {
-    if (sideCollapsedRef.current === next) return;
-    sideCollapsedRef.current = next;
-    setSideCollapsed(next);
-    try {
-      window.localStorage.setItem(SIDE_COLLAPSED_STORAGE_KEY, next ? "1" : "0");
-    } catch {
-      void 0;
-    }
-    applyChatWidth(chatPreferredRef.current, { snap: true });
-    window.clearTimeout(sideTickTimerRef.current);
-    sideTickTimerRef.current = window.setTimeout(() => setLayoutTick((v) => v + 1), 260);
-  }
-
-  useEffect(() => {
-    const finishDrag = () => {
-      if (!dragRef.current) return;
-      dragRef.current = null;
-      setChatDragging(false);
-      document.body.classList.remove("is-resizing");
-      setLayoutTick((v) => v + 1);
-    };
-    const onMove = (ev: PointerEvent) => {
-      const drag = dragRef.current;
-      if (!drag || ev.pointerId !== drag.id) return;
-      if (
-        (ev.buttons & 1) === 0
-        || ev.clientX < 0
-        || ev.clientX > window.innerWidth
-        || ev.clientY < 0
-        || ev.clientY > window.innerHeight
-      ) {
-        finishDrag();
-        return;
-      }
-      applyChatWidth(drag.startW + (drag.startX - ev.clientX), { save: true });
-    };
-    const onEnd = (ev: PointerEvent) => {
-      if (dragRef.current && ev.pointerId === dragRef.current.id) finishDrag();
-    };
-    const onResize = () => {
-      setChatLayout(clampChatBounds(chatPreferredRef.current, sideCollapsedRef.current));
-      setLayoutTick((v) => v + 1);
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onEnd);
-    window.addEventListener("pointercancel", onEnd);
-    document.documentElement.addEventListener("mouseleave", finishDrag);
-    document.documentElement.addEventListener("pointerleave", finishDrag);
-    window.addEventListener("blur", finishDrag);
-    window.addEventListener("resize", onResize);
-    return () => {
-      window.clearTimeout(chatSnapTimerRef.current);
-      window.clearTimeout(sideTickTimerRef.current);
-      document.body.classList.remove("is-resizing");
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onEnd);
-      window.removeEventListener("pointercancel", onEnd);
-      document.documentElement.removeEventListener("mouseleave", finishDrag);
-      document.documentElement.removeEventListener("pointerleave", finishDrag);
-      window.removeEventListener("blur", finishDrag);
-      window.removeEventListener("resize", onResize);
-    };
-  }, []);
-
-  const team = teams.find((item) => item.team_id === teamId) || null;
-  const conv = (team?.conversations || []).find((item) => item.conversation_id === convId) || null;
-  const currentProject = team ? projectsByTeam[team.team_id] : undefined;
-  const currentPlanLoaded = Boolean(team && projectsLoaded[team.team_id]);
+  const project = projects.find((item) => item.projectKey === projectId) || null;
+  const directory = directories.find(d => d.teamKey === (project?.teamKey || selectedDirectory.current)) || directories[0];
+  const openSheet = (tab: SheetTab, teamKey = directory?.teamKey) => setSheet({ key: Date.now(), tab, teamKey });
+  const actions = { ask, refresh: () => refreshState(false), onError: show, close: () => setSheet(null) };
+  const conv = (project?.conversations || []).find((item) => item.conversationKey === convId) || null;
+  const currentOverview = project ? overviewsByProject[project.projectKey] : undefined;
+  const currentPlanLoaded = Boolean(project && overviewsLoaded[project.projectKey]);
   const feedWait = navWait || (boot && Boolean(convId) && messages.length === 0);
-  let otherTeamsBadge: "" | "live" | "ro" = "";
+  let otherProjectsBadge: "" | "live" | "ro" = "";
   if (sideCollapsed) {
-    for (const tm of teams) {
-      if (tm.team_id === teamId) continue;
-      const proj = projectsByTeam[tm.team_id];
-      const loaded = Boolean(projectsLoaded[tm.team_id]);
-      if (teamActionCount(tm, hubs, proj, loaded, messagesByConv, t) > 0) {
-        otherTeamsBadge = "live";
+    for (const tm of projects) {
+      if (tm.projectKey === projectId) continue;
+      const proj = overviewsByProject[tm.projectKey];
+      const loaded = Boolean(overviewsLoaded[tm.projectKey]);
+      if (projectActionCount(tm, hubs, proj, loaded, messagesByConv, t) > 0) {
+        otherProjectsBadge = "live";
         break;
       }
-      const { live, ro } = teamChatUnread(tm, hubs, convId);
+      const { live, ro } = projectChatUnread(tm, hubs, convId);
       if (live > 0) {
-        otherTeamsBadge = "live";
+        otherProjectsBadge = "live";
         break;
       }
-      if (ro > 0) otherTeamsBadge = "ro";
+      if (ro > 0) otherProjectsBadge = "ro";
     }
   }
   const chatDockStyle = { "--chat-w": `${chatLayout.width}px` } as CSSProperties;
@@ -664,37 +460,57 @@ export function App() {
       <Tooltip />
       <div className="app" inert={Boolean(sheet) || confirmOpen || Boolean(guide)}>
         <Sidebar
-          teams={teams}
+          projects={projects}
           hubs={hubs}
-          teamId={teamId}
+          projectId={projectId}
           convId={convId}
-          teamsOn={Boolean(sheet)}
+          sheet={sheet?.tab}
+          teamId={directory?.teamKey}
           collapsed={sideCollapsed}
-          projectsByTeam={projectsByTeam}
-          projectsLoaded={projectsLoaded}
+          overviewsByProject={overviewsByProject}
+          overviewsLoaded={overviewsLoaded}
           messagesByConv={messagesByConv}
-          onSelectTeam={selectTeam}
-          onTeams={() => setSheet({ key: Date.now() })}
+          onSelectProject={selectProject}
+          directories={directories}
+          onSelectTeam={id => {
+            selectedDirectory.current = id;
+            selectProject("");
+          }}
+          onDeleteTeam={(team, count) => {
+            const admins = hubs.filter(h => h.my_admin);
+            const hub = admins.find(h => h.hub_id === team.hub_id);
+            const name = admins.length > 1 && hub ? `${hub.name} · ${new URL(hub.url).host} / ${team.name}` : team.name;
+            ask(t("teams.deleteImpact"), async () => {
+              await deleteTeam(team.teamKey);
+              await refreshState(false);
+              notify("teams.deleted");
+            }, { name, count });
+          }}
+          onSheet={openSheet}
           onCollapse={() => toggleSideCollapsed(true)}
         />
         <BoardPane
           ref={boardRef}
-          team={team}
+          projects={projects}
+          project={project}
           hubs={hubs}
           tab={mainTab}
           projectVersion={projectVersion}
           revision={revision}
-          project={currentProject}
-          projectLoaded={currentPlanLoaded}
+          overview={currentOverview}
+          overviewLoaded={currentPlanLoaded}
           messagesByConv={messagesByConv}
           sideCollapsed={sideCollapsed}
-          otherTeamsBadge={otherTeamsBadge}
+          otherProjectsBadge={otherProjectsBadge}
           layoutTick={layoutTick}
           onExpandSide={() => toggleSideCollapsed(false)}
-          onOpenJoin={() => setSheet({ key: Date.now(), tab: "join" })}
+          directory={directory}
+          actions={actions}
+          onSheet={openSheet}
+          onOpenJoin={() => openSheet("join")}
           onTab={(nextTab) => {
             setMainTab(nextTab);
-            if (nextTab !== "project") setProjectVersion(0);
+            if (nextTab !== "progress") setProjectVersion(0);
           }}
           onGuideAction={runWithGuide}
           onOpenConv={(tid, cid, seq) => {
@@ -703,8 +519,8 @@ export function App() {
               await showConv(tid, cid, seq);
             });
           }}
-          onEnsureTeamMessages={ensureTeamMessages}
-          onRefreshProject={refreshProjectForTeam}
+          onEnsureProjectMessages={ensureProjectMessages}
+          onRefreshProject={refreshOverview}
           onError={show}
           onAvatar={(tid, enabled, dir) => enqueue(async () => {
             await setAvatar(tid, enabled, dir);
@@ -717,58 +533,32 @@ export function App() {
             await refreshState(false);
           })}
           onTest={(tid) => run(async () => {
-            const current = teamsRef.current.find((item) => item.team_id === tid);
+            const current = projectsRef.current.find((item) => item.projectKey === tid);
             if (!current) return;
             if (isAdmin(current, hubs)) {
               await testManager(tid);
               const dm = managerDm(current);
-              if (dm) await showConv(tid, dm.conversation_id);
+              if (dm) await showConv(tid, dm.conversationKey);
               return;
             }
             const sent = await testAvatar(tid);
-            await showConv(tid, sent.conversation_id);
+            await showConv(tid, sent.conversationKey);
           })}
           onDm={(tid, peer) => enqueue(async () => {
             setError("");
             await openPeer(tid, "member", peer);
           })}
-          onInvite={(tid, name) => enqueue(async () => {
-            const saved = await inviteMember(tid, name);
+          onRenameProject={(tid, name) => enqueue(async () => {
+            await renameProject(tid, name);
+            notify("projects.saved");
             setError("");
             await refreshState(false);
-            return saved;
-          })}
-          onRemoveInvite={(tid, inviteId, name) => ask(t("ask.removeInvite", { name }), async () => {
-            await removeInvite(tid, inviteId);
-            setError("");
-            await refreshState(false);
-          })}
-          onLogin={(tid, userId) => enqueue(() => loginLink(tid, userId).then((saved) => saved.url))}
-          onRename={(tid, userId, name) => enqueue(async () => {
-            await renameMember(tid, userId, name);
-            setError("");
-            await refreshState(false);
-          })}
-          onRemove={(tid, userId, name) => ask(t("ask.removeMember", { name }), async () => {
-            await removeMember(tid, userId);
-            setError("");
-            await refreshState(false);
-          })}
-          onLeave={(tid) => ask(t("ask.leaveTeam"), async () => {
-            await leaveTeam(tid);
-            setError("");
-            await refreshState(true);
-          })}
-          onUnregister={(tid) => ask(t("ask.unregister"), async () => {
-            await unregisterTeam(tid);
-            setError("");
-            await refreshState(true);
           })}
           onDelete={(tid) => {
-            const current = teamsRef.current.find((item) => item.team_id === tid);
-            const path = current ? `${teamPath(current, hubs)}/${current.name || current.team_id}` : t("ask.thisTeam");
-            ask(t("ask.deleteTeam", { path }), async () => {
-              await deleteTeam(tid);
+            const current = projectsRef.current.find((item) => item.projectKey === tid);
+            const path = current ? `${projectPath(current, hubs)}/${current.name || current.project_id}` : t("projects.name");
+            ask(t("ask.deleteProject", { path }), async () => {
+              await deleteProject(tid);
               setError("");
               await refreshState(true);
             });
@@ -786,9 +576,9 @@ export function App() {
           data-tip={t("chat.resizeTip")}
           data-tip-cursor=""
           tabIndex={0}
-          hidden={!team}
+          hidden={!project}
           onPointerDown={(ev) => {
-            if (ev.button !== 0 || !team) return;
+            if (ev.button !== 0 || !project) return;
             ev.preventDefault();
             // 不启用 setPointerCapture，确保光标按住移出网页视口时能立即触发离开边界并自动结束拖拽。
             const pane = document.getElementById("mainPane");
@@ -801,11 +591,11 @@ export function App() {
             document.body.classList.add("is-resizing");
           }}
           onDoubleClick={() => {
-            if (!team) return;
+            if (!project) return;
             applyChatWidth(CHAT_DEFAULT_W, { save: true, snap: true });
           }}
           onKeyDown={(ev) => {
-            if (!team) return;
+            if (!project) return;
             if (ev.key === "ArrowLeft") {
               ev.preventDefault();
               applyChatWidth(chatLayout.width + 24, { save: true });
@@ -821,15 +611,15 @@ export function App() {
           <span className="pane-resizer-grip" aria-hidden="true" />
         </div>
         <ChatDock
-          teams={teams}
+          projects={projects}
           hubs={hubs}
-          team={team}
+          project={project}
           conv={conv}
           messages={messages}
           messagesByConv={messagesByConv}
           stick={stick}
           jump={jump}
-          plan={currentProject?.plan ?? null}
+          plan={currentOverview?.plan ?? null}
           planLoaded={currentPlanLoaded}
           feedWait={feedWait}
           railOn={railOn}
@@ -845,12 +635,12 @@ export function App() {
           }}
           onToggleRail={() => setRailOn((prev) => !prev)}
           onCloseRail={() => setRailOn(false)}
-          onMembers={() => { if (team) openBoardTab(team.team_id, "members"); }}
-          onSettings={() => { if (team) openBoardTab(team.team_id, "team"); }}
-          onPlan={(version) => { if (team) openBoardTab(team.team_id, "project", version); }}
+          onMembers={() => { if (project) openBoardTab(project.projectKey, "members"); }}
+          onSettings={() => { if (project) openBoardTab(project.projectKey, "settings"); }}
+          onPlan={(version) => { if (project) openBoardTab(project.projectKey, "progress", version); }}
           onConfirm={(draftId, seq) => {
-            if (!team) return Promise.resolve();
-            const tid = team.team_id;
+            if (!project) return Promise.resolve();
+            const tid = project.projectKey;
             const cid = view.current.convId;
             return run(async () => {
               await confirmPlan(tid, draftId);
@@ -860,12 +650,12 @@ export function App() {
             });
           }}
           onRetry={(messageId) => {
-            if (!team) return Promise.resolve();
-            const tid = team.team_id;
+            if (!project) return Promise.resolve();
+            const tid = project.projectKey;
             const cid = view.current.convId;
             return run(async () => {
               await retryManager(tid, messageId);
-              delete convSigRef.current[cid];
+              invalidate(cid);
               setError("");
               if (view.current.convId === cid) {
                 view.current.stick = true;
@@ -875,18 +665,18 @@ export function App() {
             });
           }}
           onPeer={(kind, peer) => {
-            if (!team) return;
+            if (!project) return;
             void run(async () => {
               setError("");
-              await openPeer(team.team_id, kind, peer);
+              await openPeer(project.projectKey, kind, peer);
             });
           }}
           onAnswer={(cardId: string, seq: number, answers: AnswerItem[]) => {
-            const tid = view.current.teamId;
+            const tid = view.current.projectId;
             const cid = view.current.convId;
             return enqueue(async () => {
               await answerCard(tid, cid, cardId, answers);
-              delete convSigRef.current[cid];
+              invalidate(cid);
               setError("");
               const triggerAnim = () => {
                 if (cid && seq) boardRef.current?.animateFinish(`pending:${tid}:${cid}:${seq}`);
@@ -900,29 +690,22 @@ export function App() {
               }
             });
           }}
-          onSend={(text, files) => {
-            const tid = view.current.teamId;
-            const cid = view.current.convId;
+          onSend={async (tid, cid, text, fileIds) => {
+            const currentProject = projectsRef.current.find((item) => item.projectKey === tid);
+            const currentConv = currentProject?.conversations?.find((item) => item.conversationKey === cid);
+            if (!currentProject || !currentConv) throw new Error(tRef.current("feed.pickConv"));
+            if (!text.trim() && !fileIds.length) throw new Error(tRef.current("err.missingContent"));
+            await sendMessage(tid, cid, text, mentionsIn(text, currentProject, currentConv), fileIds);
             return enqueue(async () => {
-              const currentTeam = teamsRef.current.find((item) => item.team_id === tid);
-              const currentConv = (currentTeam?.conversations || []).find((item) => item.conversation_id === cid);
-              if (!currentTeam || !currentConv) throw new Error(tRef.current("feed.pickConv"));
-              for (const file of files) {
-                if (file.size > FILE_LIMIT) throw new Error(tRef.current("err.fileTooLarge"));
-              }
-              if (!text.trim() && !files.length) throw new Error(tRef.current("err.missingContent"));
-              const fileIds: string[] = [];
-              for (const file of files) fileIds.push(await uploadFile(tid, cid, file));
-              await sendMessage(tid, cid, text, mentionsIn(text, currentTeam, currentConv), fileIds);
-              delete convSigRef.current[cid];
-              setError("");
-              if (view.current.convId === cid) {
+              invalidate(cid);
+              if (view.current.projectId === tid && view.current.convId === cid) {
+                setError("");
                 view.current.stick = true;
                 setStick(true);
                 try {
                   await loadMessages();
                 } catch (err) {
-                  show(err);
+                  if (view.current.convId === cid) show(err);
                 }
               }
             });
@@ -934,63 +717,41 @@ export function App() {
       </div>
       <Mask open={!!sheet} id="overlay" label={t("common.closeDialog")} onBackdrop={() => setSheet(null)}>
         <div
-          className="dlg mid"
+          className={`dlg mid${sheet?.tab === "settings" || sheet?.tab === "invite" ? " directory" : ""}`}
           id="sheet"
           inert={confirmOpen || Boolean(guide)}
           role="dialog"
           aria-modal="true"
-          aria-labelledby={sheet ? "teamsTitle" : undefined}
+          aria-labelledby={sheet ? "directoryTitle" : undefined}
           aria-label={sheet ? undefined : t("common.dialog")}
         >
           {sheet ? (
-            <TeamsSheet
+            <DirectorySheet
               key={sheet.key}
-              ref={teamsSheetRef}
+              ref={directorySheetRef}
               hubs={hubs}
-              teams={teams}
-              initialTab={sheet.tab}
-              initialHubId={sheet.hubId}
+              directories={directories}
+              projects={projects}
+              tab={sheet.tab}
+              directory={directories.find(d => d.teamKey === sheet.teamKey)}
+              active={project}
+              actions={actions}
               onClose={() => setSheet(null)}
-              onBind={(url) => enqueue(async () => {
-                const claimed = await bindHub(url);
-                setError("");
-                await refreshState(true);
-                return claimed.hub_id;
-              })}
-              onJoin={(url) => enqueue(async () => {
-                const joined = await joinTeam(url);
-                view.current.teamId = joined.team_id;
+              onInvite={() => openSheet("invite", sheet.teamKey)}
+              onJoined={async id => {
+                setSheet(null);
+                selectedDirectory.current = id;
+                view.current.projectId = "";
                 view.current.convId = "";
-                view.current.stick = true;
-                setStick(true);
                 setMainTab("todos");
-                setProjectVersion(0);
-                setError("");
-                await refreshState(true);
-                setSheet(null);
-              })}
-              onCreate={async (hubId, name, utcOffset, language) => {
-                try {
-                  await enqueue(async () => {
-                    const created = await createTeam(hubId, name, utcOffset, language);
-                    setError("");
-                    setMainTab("todos");
-                    setProjectVersion(0);
-                    await refreshState(true);
-                    setSheet(null);
-                    const createdTeam = teamsRef.current.find((item) => item.team_id === created.team_id);
-                    const dm = managerDm(createdTeam);
-                    if (dm) await showConv(created.team_id, dm.conversation_id);
-                    else selectTeam(created.team_id);
-                  });
-                } catch (err) {
-                  show(err);
-                  throw err;
-                }
+                await refreshState(true).catch(show);
               }}
-              onOpen={async (tid) => {
+              onCreated={async id => {
                 setSheet(null);
-                selectTeam(tid);
+                await refreshState(true).catch(show);
+                const dm = managerDm(projectsRef.current.find(row => row.projectKey === id));
+                if (dm) await showConv(id, dm.conversationKey);
+                else selectProject(id);
               }}
             />
           ) : null}
@@ -999,18 +760,10 @@ export function App() {
       <Mask open={confirmOpen} id="confirm" label={t("common.closeConfirm")} onBackdrop={() => { if (!confirmBusy) closeConfirm(); }}>
         <Confirm
           text={confirmText}
+          target={deleteTarget}
           busy={confirmBusy}
           onNo={() => { if (!confirmBusy) closeConfirm(); }}
-          onYes={() => {
-            const job = pending.current;
-            if (!job || confirmBusy) return;
-            pending.current = null;
-            setConfirmBusy(true);
-            void enqueue(async () => { await job(); }).catch(show).finally(() => {
-              setConfirmBusy(false);
-              setConfirmOpen(false);
-            });
-          }}
+          onYes={() => accept(run)}
         />
       </Mask>
       <Mask open={Boolean(guide)} id="guide" label={t("common.closeGuide")} onBackdrop={() => setGuide(null)}>

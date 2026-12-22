@@ -18,7 +18,7 @@ const SERVER_ERRORS_EN: Record<string, string> = {
   "上传失败": "Upload failed",
   "下载失败": "Download failed",
   "不能使用该目录": "This directory cannot be used",
-  "工作目录已被其它 team 使用": "Working directory is already used by another team",
+  "工作目录已被其他项目使用": "Working directory is already used by another project",
   "需要工作目录": "Working directory is required",
   "先让 agent 注册 CLI": "Register the agent CLI first",
   "manager 未开启": "manager is disabled",
@@ -29,7 +29,13 @@ const SERVER_ERRORS_EN: Record<string, string> = {
   "无法识别的邀请 URL": "Unrecognized invite URL",
   "只能使用管理员邀请 URL": "Only an admin invite URL can be used here",
   "只能使用邀请 URL": "Only a member invite URL can be used here",
-  "你名下已有这个 team": "You already have a team with this name",
+  "已经加入该团队": "You have already joined this team",
+  "该成员待加入": "This member has a pending invitation.",
+  "团队名称已存在": "You already manage a team with this name on this Hub",
+  "团队名称无效": "Invalid team name",
+  "需要 Hub 管理员权限": "Hub admin access required",
+  "邀请状态已变化，请重新选择成员": "The invitations have changed. Select members again.",
+  "项目名称已存在": "This team already has a project with this name",
   "成员名称已存在": "A member with this name already exists",
   "该成员处于未加入状态，请先在列表中移除后再重新生成": "This member is pending join. Remove them from the list first to regenerate the invite link.",
   "未找到": "Not found",
@@ -37,7 +43,6 @@ const SERVER_ERRORS_EN: Record<string, string> = {
   "语言无效": "Invalid language",
   "缺少名称": "Name is required",
   "缺少内容": "Message content is required",
-  "单个文件不能超过 100MB": "Each file must be 100MB or smaller",
   "邀请码已使用": "This invite link has already been used",
   "登录链接已使用": "This login link has already been used",
   "当前 TODO 状态无需生成任务书": "No task brief is needed for this TODO's current status",
@@ -55,7 +60,12 @@ function readInitialLocale(): Locale {
     const saved = window.localStorage.getItem(LOCALE_STORAGE_KEY);
     if (saved === "zh-CN" || saved === "en") return saved;
   } catch {
-    return "en";
+    void 0;
+  }
+  for (const language of navigator.languages?.length ? navigator.languages : [navigator.language]) {
+    const primary = language?.split("-")[0].toLowerCase();
+    if (primary === "zh") return "zh-CN";
+    if (primary === "en") return "en";
   }
   return "en";
 }
@@ -76,12 +86,14 @@ export function localizeError(raw: string, locale: Locale): string {
 type I18nContextValue = {
   locale: Locale;
   setLocale: (next: Locale) => void;
+  notify: (key: MessageKey, vars?: Record<string, string | number>) => void;
   t: TranslateFn;
 };
 
 const I18nContext = createContext<I18nContextValue>({
   locale: "en",
   setLocale: () => undefined,
+  notify: () => undefined,
   t: (key, vars) => formatMessage("en", key, vars),
 });
 
@@ -101,6 +113,16 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
   }, []);
 
+  const notify = useCallback((key: MessageKey, vars?: Record<string, string | number>) => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    seqRef.current += 1;
+    setToast({ id: seqRef.current, text: formatMessage(localeRef.current, key, vars) });
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      setToast(null);
+    }, 3600);
+  }, []);
+
   const setLocale = useCallback((next: Locale) => {
     if (next === localeRef.current) return;
     localeRef.current = next;
@@ -110,17 +132,11 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     } catch {
       void 0;
     }
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-    seqRef.current += 1;
-    setToast({ id: seqRef.current, text: formatMessage(next, "ui.langSwitchedToast") });
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = null;
-      setToast(null);
-    }, 3600);
-  }, []);
+    notify("ui.langSwitchedToast");
+  }, [notify]);
 
   const t = useCallback<TranslateFn>((key, vars) => formatMessage(locale, key, vars), [locale]);
-  const value = useMemo(() => ({ locale, setLocale, t }), [locale, setLocale, t]);
+  const value = useMemo(() => ({ locale, setLocale, notify, t }), [locale, setLocale, notify, t]);
 
   return (
     <I18nContext.Provider value={value}>

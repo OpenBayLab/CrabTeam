@@ -1,630 +1,815 @@
 import { randomBytes } from "node:crypto";
-import { Errors } from "../shared/errors.js";
-import { textUnits } from "../shared/text-units.js";
+import { isUtcOffset } from "../../../shared/time.js";
+import { Errors, HubError } from "../shared/errors.js";
+import { allocateId } from "../shared/ids.js";
 import {
-  BriefsFileSchema,
-  DraftSchema,
-  PatchTodoRequestSchema,
-  PlanBodySchema,
-  PlanSchema,
-  ProgressSchema,
-  PutProgressRequestSchema,
-  TEAM_ACCEPTING,
-  TEAM_ACTIVE,
-  TEAM_DISCUSSING,
-  type BriefsFile,
+  ConversationSchema,
+  ConversationsFileSchema,
+  parseName,
+  ReadsFileSchema,
+  PROJECT_DISCUSSING,
+  ProjectFileSchema,
   type Conversation,
-  type DraftFile,
-  type PlanBody,
-  type PlanConfirmPayload,
-  type PlanFile,
-  type ProgressFile,
-  type TeamFile,
-  type Todo,
-  type TodoBriefReason,
+  type ProjectFile,
+  type ProjectLanguage,
 } from "../shared/schemas/index.js";
 import type { Store } from "../store/index.js";
-import type { Actor } from "../team/index.js";
 
-const MAX_REQUIREMENTS_UNITS = 400;
-const DELIVERABLE_DESC_LIMIT_MSG = "计划书交付物 description 过长（上限约 200 中文字 / 400 英文字符）；请仅保留管理员已确认的具体要求与验收口径，删去未约定的脑补细则后重试 (Deliverable description exceeds the 200-CJK / 400-char limit; keep only admin-confirmed requirements and acceptance criteria).";
-const REQUIREMENTS_LIMIT_MSG = "TODO requirements 过长（上限约 200 中文字 / 400 英文字符）；请严守零脑补原则，删去擅自拆解的执行步骤与未约定的细则，仅保留管理员已确认的硬约束与关联 /crabteam-public/ 文件路径后重试 (TODO requirements exceeds the 200-CJK / 400-char limit; keep only admin-confirmed hard constraints and /crabteam-public/ file paths, removing invented steps or unapproved details).";
+import type { Identity } from "../auth/index.js";
+import { createLifetime } from "./lifetime.js";
 
-export interface ProjectView {
-  team_id: string;
-  name: string;
-  status: string;
-  members: TeamFile["members"];
-  manager_dms: { member_id: string; conversation_id: string }[];
-  plan: PlanFile | null;
-  progress: ProgressFile | null;
+export type Actor = Identity;
+
+type AgentProgress = { started_ms: number; step: number; action: string };
+type AgentState = { status: string; progress?: AgentProgress };
+
+export interface ProjectEvent {
+  progress?: AgentProgress;
+  type: "project.changed" | "project.removed" | "member.changed" | "read.updated" | "agent.changed";
+  project_id: string;
+  conversation_id?: string;
+  seq?: number;
+  user_id?: string;
+  agent_type?: string;
+  status?: string;
+  error?: string;
+  next_wake_at?: string | null;
 }
 
-export interface PendingBrief {
-  type: "todo_brief";
-  todo_id: string;
-  rev: number;
-  reason: TodoBriefReason;
-  milestone_id: string;
-  title: string;
-  requirements: string;
-  status: "open" | "rejected";
-  due_at: number;
-  at: number;
+function validSeg(value: string): boolean {
+  return Boolean(value) && value !== "." && value !== ".." && !value.includes("/") && !value.includes("\\") && !value.includes("\0");
 }
 
-function canonTodo(todo: Todo): string {
-  return JSON.stringify({
-    id: todo.id,
-    milestone_id: todo.milestone_id,
-    assignee: todo.assignee,
-    title: todo.title,
-    requirements: todo.requirements,
-    due_at: todo.due_at,
-    check_at: todo.check_at,
-    status: todo.status,
-    files: todo.files,
-    history: todo.history.map((item) => ({ at: item.at, by: item.by, action: item.action, note: item.note })),
-  });
+function projectIdOf(conversationId: string): string | null {
+  const index = conversationId.lastIndexOf(".");
+  if (index <= 0) return null;
+  const projectId = conversationId.slice(0, index);
+  const rest = conversationId.slice(index + 1);
+  if (!validSeg(projectId) || !validSeg(rest)) return null;
+  return projectId;
 }
 
-export function assertPlanRules(body: PlanBody, memberIds: Set<string>): void {
-  const milestones = body.milestones;
-  if (new Set(milestones.map((item) => item.id)).size !== milestones.length) {
-    throw Errors.invalidRequest("milestone id 重复");
-  }
-  const byId = new Map(milestones.map((item) => [item.id, item]));
-  const color = new Map<string, number>();
-  const visit = (id: string): void => {
-    const state = color.get(id) ?? 0;
-    if (state === 1) throw Errors.invalidRequest("milestone 依赖存在环");
-    if (state === 2) return;
-    color.set(id, 1);
-    const current = byId.get(id);
-    if (!current) throw Errors.invalidRequest("依赖的 milestone 不存在");
-    for (const dep of current.depends_on) {
-      if (!byId.has(dep)) throw Errors.invalidRequest("依赖的 milestone 不存在");
-      visit(dep);
-    }
-    color.set(id, 2);
-  };
-  for (const id of byId.keys()) visit(id);
-
-  const finalAt = body.final_deadline;
-  for (const item of milestones) {
-    const at = item.deadline;
-    if (at > finalAt) throw Errors.invalidRequest("milestone DDL 晚于最终 DDL");
-    for (const dep of item.depends_on) {
-      const parent = byId.get(dep);
-      if (parent && at < parent.deadline) {
-        throw Errors.invalidRequest("milestone DDL 早于依赖");
-      }
-    }
-  }
-
-  const deliverables = [...body.required_deliverables, ...body.optional_deliverables];
-  if (new Set(deliverables.map((item) => item.id)).size !== deliverables.length) {
-    throw Errors.invalidRequest("交付物 id 重复");
-  }
-  for (const item of deliverables) {
-    if (textUnits(item.description) > MAX_REQUIREMENTS_UNITS) {
-      throw Errors.invalidRequest(DELIVERABLE_DESC_LIMIT_MSG);
-    }
-  }
-  const known = new Set(deliverables.map((item) => item.id));
-  const covered = new Set<string>();
-  for (const item of milestones) {
-    for (const id of item.deliverable_ids) {
-      if (!known.has(id)) throw Errors.invalidRequest("milestone 引用了不存在的交付物");
-      covered.add(id);
-    }
-  }
-  if (body.required_deliverables.some((item) => !covered.has(item.id))) {
-    throw Errors.invalidRequest("必要交付物未覆盖");
-  }
-
-  if (new Set(body.members.map((item) => item.member_id)).size !== body.members.length) {
-    throw Errors.invalidRequest("计划书成员重复");
-  }
-  if (body.members.some((item) => !memberIds.has(item.member_id))) {
-    throw Errors.invalidRequest("计划书成员不是当前成员");
-  }
+function newConversationId(projectId: string): string {
+  return `${projectId}.${randomBytes(4).toString("hex")}`;
 }
 
-function assertProgress(plan: PlanFile, current: ProgressFile | null, input: {
-  milestone_states: ProgressFile["milestone_states"];
-  todos: Todo[];
-}, memberIds: Set<string>): void {
-  const ids = plan.milestones.map((item) => item.id);
-  const states = input.milestone_states;
-  if (Object.keys(states).length !== ids.length || ids.some((id) => !states[id])) {
-    throw Errors.invalidRequest("milestone 状态与计划书不一致");
-  }
-  if (new Set(input.todos.map((item) => item.id)).size !== input.todos.length) {
-    throw Errors.invalidRequest("TODO id 重复");
-  }
-  const incoming = new Map(input.todos.map((item) => [item.id, item]));
-  for (const old of current?.todos ?? []) {
-    const found = incoming.get(old.id);
-    if (!found || canonTodo(found) !== canonTodo(old)) throw Errors.invalidRequest("已有 TODO 被修改");
-  }
-  const oldIds = new Set((current?.todos ?? []).map((item) => item.id));
-  const milestones = new Map(plan.milestones.map((item) => [item.id, item]));
-  for (const todo of input.todos) {
-    const milestone = milestones.get(todo.milestone_id);
-    if (!milestone) throw Errors.invalidRequest("TODO 的 milestone 不存在");
-    if (todo.due_at > milestone.deadline) {
-      throw Errors.invalidRequest("TODO 截止时间晚于 milestone DDL");
-    }
-    if (!oldIds.has(todo.id) && todo.status !== "done" && todo.status !== "cancelled" && !memberIds.has(todo.assignee)) {
-      throw Errors.invalidRequest("TODO 负责人不是当前成员");
-    }
-    if (!oldIds.has(todo.id) && textUnits(todo.requirements) > MAX_REQUIREMENTS_UNITS) {
-      throw Errors.invalidRequest(REQUIREMENTS_LIMIT_MSG);
-    }
-  }
-  const occupied = new Set((current?.todos ?? []).map((item) => item.milestone_id));
-  for (const milestone of plan.milestones) {
-    const state = states[milestone.id];
-    if (state === "done" || state === "missed") continue;
-    if (!milestone.depends_on.every((id) => states[id] === "done")) continue;
-    if (occupied.has(milestone.id)) continue;
-    if (!input.todos.some((item) => item.milestone_id === milestone.id)) {
-      throw Errors.invalidRequest("可启动 milestone 没有 TODO");
-    }
-  }
+function memberPart(userId: string) {
+  return { kind: "member" as const, member_id: userId };
 }
 
-function adminConversation(team: TeamFile, conversations: Conversation[]): Conversation | null {
-  const admin = team.members.find((item) => item.is_admin);
-  if (!admin) return null;
+function managerPart() {
+  return { kind: "manager" as const, member_id: null };
+}
+
+function avatarPart(userId: string) {
+  return { kind: "avatar" as const, member_id: userId };
+}
+
+export function selfAvatarConversation(conversations: Conversation[], userId: string): Conversation | undefined {
+  return conversations.find((item) => item.type === "avatar_dm"
+    && item.participants.some((part) => part.kind === "member" && part.member_id === userId)
+    && item.participants.some((part) => part.kind === "avatar" && part.member_id === userId));
+}
+
+export function memberManagerDm(conversations: Conversation[], userId: string): Conversation | undefined {
   return conversations.find((item) => item.type === "manager_dm"
-    && item.participants.some((part) => part.member_id === admin.user_id)) ?? null;
+    && item.participants.some((part) => part.kind === "member" && part.member_id === userId));
 }
 
-function managerDms(conversations: Conversation[]): ProjectView["manager_dms"] {
-  const out: ProjectView["manager_dms"] = [];
-  for (const item of conversations) {
-    if (item.type !== "manager_dm" || item.closed) continue;
-    const memberId = item.participants.find((part) => part.kind === "member")?.member_id;
-    if (!memberId) continue;
-    out.push({ member_id: memberId, conversation_id: item.conversation_id });
-  }
-  return out;
+export function avatarCanRead(conv: Conversation, userId: string): boolean {
+  if (conv.participants.some((part) => part.kind === "avatar" && part.member_id === userId)) return true;
+  return conv.type === "manager_dm"
+    && conv.participants.some((part) => part.kind === "member" && part.member_id === userId);
 }
+
+function sameMembers(ids: string[], want: string[]): boolean {
+  if (ids.length !== want.length) return false;
+  const sorted = [...ids].sort();
+  const expected = [...want].sort();
+  return sorted.every((item, index) => item === expected[index]);
+}
+
+export function canRead(actor: Actor, conv: Conversation): boolean {
+  if (conv.participants.some((item) => item.kind === "member" && item.member_id === actor.user_id)) return true;
+  return conv.readonly_viewers.includes(actor.user_id);
+}
+
+export function canSpeak(actor: Actor, conv: Conversation, as?: string): boolean {
+  if (conv.closed) return false;
+  if ((as ?? "member") !== "member") return false;
+  return conv.participants.some((item) => item.kind === "member" && item.member_id === actor.user_id);
+}
+
+export async function assertConversationRead(
+  actor: Actor, conv: Conversation, as: string | undefined,
+  checkAdmin: (actor: Actor, projectId: string) => Promise<unknown>,
+  avatarOf: (projectId: string, userId: string) => Promise<{ enabled: boolean } | null>,
+) {
+  if (as === "manager") {
+    await checkAdmin(actor, conv.project_id);
+    if (!conv.participants.some(p => p.kind === "manager")) throw Errors.forbidden();
+  } else if (as === "avatar") {
+    if (!(await avatarOf(conv.project_id, actor.user_id))?.enabled || !avatarCanRead(conv, actor.user_id)) throw Errors.forbidden();
+  } else if (!canRead(actor, conv)) throw Errors.forbidden();
+}
+
+const READ_FLUSH_MS = 2_000;
 
 export function createProject(store: Store, deps: {
   now?: () => number;
-  publish: (userIds: string[], event: { type: string; team_id: string }) => void;
-  listFor: (actor: Actor) => Promise<{ team: TeamFile; conversations: Conversation[] }[]>;
-  setStatus: (teamId: string, status: TeamFile["status"]) => Promise<void>;
-  assertAdmin: (actor: Actor, teamId: string) => Promise<TeamFile>;
-  getTeam: (teamId: string) => Promise<TeamFile | null>;
-  listConversations: (teamId: string) => Promise<Conversation[]>;
+  publish: (userIds: string[], event: ProjectEvent) => void;
   appendSystem: (conversationId: string, text: string) => Promise<unknown>;
-  appendPlanConfirm: (conversationId: string, payload: PlanConfirmPayload) => Promise<unknown>;
+  onProjectCreated?: (project: ProjectFile) => Promise<void>;
+  provision?: (projectId: string) => Promise<void>;
+  deprovision?: (projectId: string) => Promise<void>;
+  onMemberAdded?: (projectId: string, ownerId: string) => Promise<void>;
+  onMemberRemoved?: (projectId: string, ownerId: string) => Promise<void>;
+  onProjectPurged?: (projectId: string) => Promise<void>;
+  onAgentEnabled?: (projectId: string, ownerId: string, type: "manager" | "avatar", enabled: boolean) => Promise<void>;
+  schedule?: (fn: () => void, ms: number) => unknown;
+  cancel?: (handle: unknown) => void;
 }) {
   const now = deps.now ?? (() => Date.now());
+  const schedule = deps.schedule ?? ((fn, ms) => setTimeout(fn, ms));
+  const cancel = deps.cancel ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const lifetime = createLifetime();
+  const reads = new Map<string, Map<string, Map<string, number>>>();
+  const dirty = new Set<string>();
+  const flushTimers = new Map<string, unknown>();
+  const managerStates = new Map<string, AgentState>();
+  const avatarStates = new Map<string, AgentState>();
 
-  async function versionNumbers(rel: string): Promise<number[]> {
-    const found: number[] = [];
-    for (const name of await store.listDir(rel)) {
-      const match = /^v(\d+)\.json$/.exec(name);
-      if (match) found.push(Number(match[1]));
+  function inScope(actor: Actor, project: ProjectFile) {
+    if (actor.is_admin && actor.team_id === null) return actor.user_id === project.owner_id;
+    return actor.team_id === project.team_id && (!actor.is_admin || actor.user_id === project.owner_id);
+  }
+
+  async function visibleTo(actor: Actor, projectId: string) {
+    const project = await readProject(projectId);
+    if (!project || !inScope(actor, project)) return null;
+    if (!project.members.some(member => member.user_id === actor.user_id)) return null;
+    const conversations = (await readConversations(projectId)).filter(item => canRead(actor, item));
+    return { project, conversations, role: actor.is_admin ? "admin" as const : "member" as const };
+  }
+
+  function isEnoent(err: unknown): boolean {
+    return Boolean(err && typeof err === "object" && "code" in err && (err as { code?: string }).code === "ENOENT");
+  }
+
+  const catalog = new Map<string, ProjectFile>();
+  const byMember = new Map<string, Set<string>>();
+
+  function removeIndex(id: string) {
+    const row = catalog.get(id);
+    if (!row) return;
+    for (const member of row.members) {
+      const ids = byMember.get(member.user_id);
+      ids?.delete(id);
+      if (!ids?.size) byMember.delete(member.user_id);
     }
-    return found;
+    catalog.delete(id);
   }
 
-  async function latestPlan(teamId: string): Promise<PlanFile | null> {
-    const versions = await versionNumbers(`teams/${teamId}/plan`);
-    if (!versions.length) return null;
-    const version = Math.max(...versions);
-    return store.readJson(`teams/${teamId}/plan/v${version}.json`, PlanSchema);
+  function indexProject(row: ProjectFile) {
+    removeIndex(row.project_id);
+    catalog.set(row.project_id, row);
+    for (const member of row.members) {
+      const ids = byMember.get(member.user_id) ?? new Set();
+      ids.add(row.project_id);
+      byMember.set(member.user_id, ids);
+    }
   }
 
-  async function latestProgress(teamId: string): Promise<ProgressFile | null> {
-    const versions = await versionNumbers(`teams/${teamId}/progress`);
-    if (!versions.length) return null;
-    const version = Math.max(...versions);
-    return store.readJson(`teams/${teamId}/progress/v${version}.json`, ProgressSchema);
+  async function saveProject(row: ProjectFile) {
+    await store.writeJson(`projects/${row.project_id}/project.json`, row);
+    indexProject(row);
   }
 
-  async function readBriefs(teamId: string): Promise<BriefsFile> {
-    const rel = `teams/${teamId}/briefs.json`;
-    if (!(await store.exists(rel))) return { todos: {} };
-    const loaded = await store.readJson(rel, BriefsFileSchema);
-    return {
-      todos: Object.fromEntries(Object.entries(loaded.todos).map(([id, state]) => [
-        id,
-        { ...state, delivered: { ...state.delivered } },
-      ])),
-    };
+  async function readProject(projectId: string): Promise<ProjectFile | null> {
+    if (!validSeg(projectId)) return null;
+    try {
+      const cached = catalog.get(projectId);
+      if (cached) return cached;
+      const row = await store.readJson(`projects/${projectId}/project.json`, ProjectFileSchema);
+      indexProject(row);
+      return row;
+    } catch (err) {
+      if (isEnoent(err)) return null;
+      throw err;
+    }
   }
 
-  async function writeBriefs(teamId: string, briefs: BriefsFile): Promise<void> {
-    await store.writeJson(`teams/${teamId}/briefs.json`, BriefsFileSchema.parse(briefs));
+  async function readConversations(projectId: string): Promise<Conversation[]> {
+    if (!validSeg(projectId)) return [];
+    try {
+      return (await store.readJson(`projects/${projectId}/conversations.json`, ConversationsFileSchema)).conversations;
+    } catch (err) {
+      if (isEnoent(err)) return [];
+      throw err;
+    }
   }
 
-  async function readDraft(teamId: string, draftId: string): Promise<DraftFile | null> {
-    if (!/^dr_[0-9a-f]+$/.test(draftId)) return null;
-    const rel = `teams/${teamId}/plan/drafts/${draftId}.json`;
-    if (!(await store.exists(rel))) return null;
-    return store.readJson(rel, DraftSchema);
+  async function checkProjectName(teamId: string, name: string, exceptId?: string) {
+    for (const id of catalog.keys()) {
+      if (id === exceptId) continue;
+      const existing = await readProject(id);
+      if (existing?.team_id === teamId && existing.name === name) throw Errors.invalidRequest("项目名称已存在");
+    }
   }
 
-  function memberIds(team: TeamFile): string[] {
-    return team.members.map((item) => item.user_id);
+  async function loadReads(projectId: string): Promise<Map<string, Map<string, number>>> {
+    const found = reads.get(projectId);
+    if (found) return found;
+    const map = new Map<string, Map<string, number>>();
+    try {
+      const file = await store.readJson(`projects/${projectId}/reads.json`, ReadsFileSchema);
+      for (const [userId, convs] of Object.entries(file.reads)) {
+        map.set(userId, new Map(Object.entries(convs)));
+      }
+    } catch (err) {
+      if (!isEnoent(err)) throw err;
+    }
+    reads.set(projectId, map);
+    return map;
+  }
+
+  async function ensureReads(projectId: string): Promise<Map<string, Map<string, number>>> {
+    return store.withLock(`reads:${projectId}`, () => loadReads(projectId));
+  }
+
+  async function flushReads(projectId: string): Promise<void> {
+    await store.withLock(`reads:${projectId}`, async () => {
+      if (!dirty.has(projectId)) return;
+      const map = reads.get(projectId) ?? new Map<string, Map<string, number>>();
+      const dumped: Record<string, Record<string, number>> = {};
+      for (const [userId, convs] of map) dumped[userId] = Object.fromEntries(convs);
+      await store.writeJson(`projects/${projectId}/reads.json`, { reads: dumped });
+      dirty.delete(projectId);
+    });
+  }
+
+  function scheduleFlush(projectId: string): void {
+    const prev = flushTimers.get(projectId);
+    if (prev != null) cancel(prev);
+    const handle = schedule(() => {
+      flushTimers.delete(projectId);
+      void flushReads(projectId);
+    }, READ_FLUSH_MS);
+    flushTimers.set(projectId, handle);
+  }
+
+  async function forgetProject(projectId: string): Promise<void> {
+    const handle = flushTimers.get(projectId);
+    if (handle != null) cancel(handle);
+    flushTimers.delete(projectId);
+    managerStates.delete(projectId);
+    for (const key of avatarStates.keys()) {
+      if (key.startsWith(`${projectId}:`)) avatarStates.delete(key);
+    }
+    await store.withLock(`reads:${projectId}`, async () => {
+      dirty.delete(projectId);
+      reads.delete(projectId);
+    });
+  }
+
+  async function reportAgentStatus(input: {
+    project_id: string;
+    agent_type: "manager" | "avatar";
+    owner_id: string;
+    status: string;
+    progress?: AgentProgress;
+    error?: string;
+    next_wake_at?: string | null;
+  }): Promise<void> {
+    const state = { status: input.status, progress: input.status === "running" ? input.progress : undefined };
+    if (input.agent_type === "manager") managerStates.set(input.project_id, state);
+    else avatarStates.set(`${input.project_id}:${input.owner_id}`, state);
+    deps.publish([input.owner_id], {
+      type: "agent.changed",
+      project_id: input.project_id,
+      agent_type: input.agent_type,
+      user_id: input.owner_id,
+      ...state,
+      error: input.error,
+      next_wake_at: input.next_wake_at,
+    });
+  }
+
+  function sandboxError(err: unknown): never {
+    if (err instanceof HubError) throw err;
+    throw Errors.sandboxFailed(err instanceof Error ? err.message : String(err));
+  }
+
+  function purge(project: ProjectFile) {
+    return lifetime.close(project.project_id, () => removeProject(project));
+  }
+
+  async function removeProject(project: ProjectFile): Promise<void> {
+    if (deps.deprovision) {
+      try {
+        await deps.deprovision(project.project_id);
+      } catch (err) {
+        sandboxError(err);
+      }
+    }
+    if (deps.onProjectPurged) await deps.onProjectPurged(project.project_id);
+    await forgetProject(project.project_id);
+    await store.withLock(`project:${project.project_id}`, async () => {
+      await store.removeProject(project.project_id);
+      removeIndex(project.project_id);
+    });
+    deps.publish(project.members.map(member => member.user_id), { type: "project.removed", project_id: project.project_id });
+  }
+
+  async function dropMember(projectId: string, userId: string, text: string): Promise<void> {
+    const saved = await store.withLock(`project:${projectId}`, async () => {
+      const project = await readProject(projectId);
+      if (!project) throw Errors.notFound();
+      const target = project.members.find((item) => item.user_id === userId);
+      if (!target) throw Errors.invalidRequest("不是该项目成员");
+      if (target.is_admin) throw Errors.forbidden();
+      const conversations = await readConversations(projectId);
+      const group = conversations.find((item) => item.type === "group");
+      if (!group) throw Errors.notFound();
+      const next = conversations.map((item) => {
+        const involved = item.participants.some((part) => part.member_id === userId);
+        if (item.type === "group") {
+          return {
+            ...item,
+            participants: item.participants.filter((part) => !(part.kind === "member" && part.member_id === userId)),
+          };
+        }
+        return involved ? { ...item, closed: true } : item;
+      });
+      const members = project.members.filter((item) => item.user_id !== userId);
+      const former = project.former_members.some((item) => item.user_id === userId)
+        ? project.former_members
+        : [...project.former_members, { user_id: userId, display_name: target.display_name }];
+      await saveProject({ ...project, members, former_members: former });
+      await store.writeJson(`projects/${projectId}/conversations.json`, { conversations: next });
+      return { groupId: group.conversation_id, memberIds: members.map((item) => item.user_id) };
+    });
+    avatarStates.delete(`${projectId}:${userId}`);
+    await deps.appendSystem(saved.groupId, text);
+    if (deps.onMemberRemoved) await deps.onMemberRemoved(projectId, userId);
+    deps.publish([userId], { type: "project.removed", project_id: projectId });
+    deps.publish(saved.memberIds, { type: "member.changed", project_id: projectId });
   }
 
   return {
-    async progressCounts(teamId: string): Promise<{ done: number; total: number }> {
-      const progress = await latestProgress(teamId);
-      const todos = (progress?.todos ?? []).filter((item) => item.status !== "cancelled");
-      return { done: todos.filter((item) => item.status === "done").length, total: todos.length };
+    canRead,
+    canSpeak,
+    reportAgentStatus,
+
+    ownProgress(projectId: string, userId: string, admin: boolean) {
+      return (admin ? managerStates.get(projectId) : avatarStates.get(`${projectId}:${userId}`))?.progress;
     },
 
-    async view(teamId: string): Promise<ProjectView> {
-      const team = await deps.getTeam(teamId);
-      if (!team) throw new Error("没有这个 team");
-      const conversations = await deps.listConversations(teamId);
-      return {
-        team_id: team.team_id,
-        name: team.name,
-        status: team.status,
-        members: team.members,
-        manager_dms: managerDms(conversations),
-        plan: await latestPlan(teamId),
-        progress: await latestProgress(teamId),
-      };
+    getManagerStatus(projectId: string): string {
+      return managerStates.get(projectId)?.status ?? "idle";
     },
 
-    async get(actor: Actor, teamId: string): Promise<ProjectView> {
-      const row = (await deps.listFor(actor)).find((item) => item.team.team_id === teamId);
-      if (!row) throw Errors.notFound();
-      return {
-        team_id: row.team.team_id,
-        name: row.team.name,
-        status: row.team.status,
-        members: row.team.members,
-        manager_dms: managerDms(row.conversations),
-        plan: await latestPlan(teamId),
-        progress: await latestProgress(teamId),
-      };
+    getAvatarStatus(projectId: string, userId: string): string {
+      return avatarStates.get(`${projectId}:${userId}`)?.status ?? "idle";
     },
 
-    async getPlanVersion(actor: Actor, teamId: string, version: number): Promise<PlanFile | DraftFile> {
-      const row = (await deps.listFor(actor)).find((item) => item.team.team_id === teamId);
-      if (!row) throw Errors.notFound();
-      const official = `teams/${teamId}/plan/v${version}.json`;
-      if (await store.exists(official)) return store.readJson(official, PlanSchema);
-      const drafts: DraftFile[] = [];
-      for (const name of await store.listDir(`teams/${teamId}/plan/drafts`)) {
-        if (!name.endsWith(".json")) continue;
-        const draft = await store.readJson(`teams/${teamId}/plan/drafts/${name}`, DraftSchema);
-        if (draft.version === version) drafts.push(draft);
+    async resetRunningForUser(userId: string): Promise<void> {
+      for (const projectId of byMember.get(userId) ?? []) {
+        const project = await readProject(projectId);
+        if (!project) continue;
+        const mgr = managerStates.get(projectId)?.status;
+        if (project.owner_id === userId && (mgr === "running" || mgr === "queued")) {
+          await reportAgentStatus({ project_id: projectId, agent_type: "manager", owner_id: userId, status: "idle" });
+        }
+        const av = avatarStates.get(`${projectId}:${userId}`)?.status;
+        if (av === "running" || av === "queued") {
+          await reportAgentStatus({ project_id: projectId, agent_type: "avatar", owner_id: userId, status: "idle" });
+        }
       }
-      drafts.sort((a, b) => b.created_at - a.created_at);
-      if (!drafts[0]) throw Errors.notFound();
-      return drafts[0];
     },
 
-    async submitDraft(actor: Actor, teamId: string, input: unknown): Promise<DraftFile> {
-      const team = await deps.assertAdmin(actor, teamId);
-      const body = PlanBodySchema.parse(input);
-      assertPlanRules(body, new Set(memberIds(team)));
-      return store.withLock(`project:${teamId}`, async () => {
-        const versions = await versionNumbers(`teams/${teamId}/plan`);
-        const draft = DraftSchema.parse({
-          ...body,
-          draft_id: `dr_${randomBytes(4).toString("hex")}`,
-          team_id: teamId,
-          version: (versions.length ? Math.max(...versions) : 0) + 1,
-          status: "draft",
-          created_at: now(),
+    async listConversations(projectId: string): Promise<Conversation[]> {
+      return readConversations(projectId);
+    },
+
+    async getConversation(conversationId: string): Promise<Conversation | null> {
+      const projectId = projectIdOf(conversationId);
+      if (!projectId) return null;
+      const found = (await readConversations(projectId)).find((item) => item.conversation_id === conversationId);
+      return found ? ConversationSchema.parse(found) : null;
+    },
+
+    async createProject(actor: Actor, name: string, utcOffset: number, language: ProjectLanguage = "en"): Promise<ProjectFile> {
+      if (!actor.is_admin || !actor.team_id) throw Errors.forbidden();
+      if (!isUtcOffset(utcOffset)) throw Errors.invalidRequest("时区无效");
+      if (language !== "en" && language !== "zh-CN") throw Errors.invalidRequest("语言无效");
+      const trimmed = parseName(name);
+      const projectId = await allocateId(store, "p");
+      const project: ProjectFile = {
+        team_id: actor.team_id,
+        invite_ids: [],
+        project_id: projectId,
+        owner_id: actor.user_id,
+        name: trimmed,
+        utc_offset: utcOffset,
+        language,
+        status: PROJECT_DISCUSSING,
+        manager_enabled: false,
+        members: [{ user_id: actor.user_id, display_name: parseName(actor.display_name), is_admin: true, avatar_enabled: false }],
+        former_members: [],
+        created_at: now(),
+      };
+      const conversations: Conversation[] = [
+        {
+          conversation_id: newConversationId(projectId),
+          project_id: projectId,
+          type: "group",
+          participants: [memberPart(actor.user_id), managerPart()],
+          readonly_viewers: [],
+          closed: false,
+        },
+        {
+          conversation_id: newConversationId(projectId),
+          project_id: projectId,
+          type: "manager_dm",
+          participants: [memberPart(actor.user_id), managerPart()],
+          readonly_viewers: [],
+          closed: false,
+        },
+      ];
+      await store.withLock(`owner:${actor.user_id}`, async () => {
+        await checkProjectName(project.team_id, trimmed);
+        await store.withLock(`project:${projectId}`, async () => {
+          await saveProject(project);
+          await store.writeJson(`projects/${projectId}/conversations.json`, { conversations });
         });
-        await store.writeJson(`teams/${teamId}/plan/drafts/${draft.draft_id}.json`, draft);
-        const dm = adminConversation(team, await deps.listConversations(teamId));
-        if (!dm) throw Errors.notFound();
-        await deps.appendPlanConfirm(dm.conversation_id, {
-          draft_id: draft.draft_id,
-          version: draft.version,
-          name: draft.name,
-          final_deadline: draft.final_deadline,
-          milestone_count: draft.milestones.length,
-          deliverable_count: draft.required_deliverables.length,
-          change_note: draft.change_note,
-        });
-        deps.publish(memberIds(team), { type: "project.changed", team_id: teamId });
-        return draft;
       });
-    },
-
-    async confirmDraft(actor: Actor, teamId: string, draftId: string): Promise<PlanFile> {
-      const team = await deps.assertAdmin(actor, teamId);
-      return store.withLock(`project:${teamId}`, async () => {
-        const draft = await readDraft(teamId, draftId);
-        if (!draft) throw Errors.notFound();
-        assertPlanRules(draft, new Set(memberIds(team)));
-        const versions = await versionNumbers(`teams/${teamId}/plan`);
-        const latest = versions.length ? Math.max(...versions) : 0;
-        if (draft.version !== latest + 1) throw Errors.invalidRequest("计划书草稿已过期");
-        const official = PlanSchema.parse({
-          plan_id: `pl_${randomBytes(4).toString("hex")}`,
-          team_id: teamId,
-          version: draft.version,
-          status: "official",
-          name: draft.name,
-          description: draft.description,
-          final_deadline: draft.final_deadline,
-          required_deliverables: draft.required_deliverables,
-          optional_deliverables: draft.optional_deliverables,
-          milestones: draft.milestones,
-          members: draft.members,
-          change_note: draft.change_note,
-          confirmed_at: now(),
-          confirmed_by: actor.user_id,
-        });
-        await store.writeJson(`teams/${teamId}/plan/v${official.version}.json`, official);
-        const statusChanged = team.status !== TEAM_ACTIVE;
-        if (statusChanged) await deps.setStatus(teamId, TEAM_ACTIVE);
-        const group = (await deps.listConversations(teamId)).find((item) => item.type === "group");
-        if (!group) throw Errors.notFound();
-        const text = team.status === TEAM_DISCUSSING
-          ? `计划书 v${official.version} 已生效，项目正式启动`
-          : `计划书 v${official.version} 已生效`;
-        await deps.appendSystem(group.conversation_id, text);
-        const ids = memberIds(team);
-        if (statusChanged) deps.publish(ids, { type: "team.changed", team_id: teamId });
-        deps.publish(ids, { type: "project.changed", team_id: teamId });
-        return official;
-      });
-    },
-
-    async putProgress(actor: Actor, teamId: string, input: unknown): Promise<ProgressFile> {
-      const team = await deps.assertAdmin(actor, teamId);
-      const body = PutProgressRequestSchema.parse(input);
-      return store.withLock(`project:${teamId}`, async () => {
-        const plan = await latestPlan(teamId);
-        if (!plan) throw Errors.invalidRequest("还没有正式计划书");
-        const current = await latestProgress(teamId);
-        if (body.base_version !== (current?.version ?? 0)) throw Errors.versionConflict();
-        assertProgress(plan, current, body, new Set(memberIds(team)));
-        const next = ProgressSchema.parse({
-          table_id: `pt_${randomBytes(4).toString("hex")}`,
-          team_id: teamId,
-          version: (current?.version ?? 0) + 1,
-          plan_version: plan.version,
-          trigger: body.trigger,
-          milestone_states: body.milestone_states,
-          todos: body.todos,
-        });
-        await store.writeJson(`teams/${teamId}/progress/v${next.version}.json`, next);
-        const oldIds = new Set((current?.todos ?? []).map((item) => item.id));
-        const briefs = await readBriefs(teamId);
-        let briefsChanged = false;
-        const stamp = now();
-        for (const todo of next.todos) {
-          if (oldIds.has(todo.id)) continue;
-          briefs.todos[todo.id] = {
-            rev: 1,
-            assignee: todo.assignee,
-            reason: "assigned",
-            updated_at: stamp,
-            delivered: {},
-          };
-          briefsChanged = true;
+      if (deps.provision) {
+        try {
+          await deps.provision(project.project_id);
+        } catch (err) {
+          await store.removeProject(project.project_id).catch(() => undefined);
+          removeIndex(project.project_id);
+          sandboxError(err);
         }
-        if (briefsChanged) await writeBriefs(teamId, briefs);
-        const group = (await deps.listConversations(teamId)).find((item) => item.type === "group");
-        if (!group) throw Errors.notFound();
-        await deps.appendSystem(group.conversation_id, `推进表已更新至 v${next.version}`);
-        deps.publish(memberIds(team), { type: "project.changed", team_id: teamId });
-        return next;
-      });
+      }
+      deps.publish([actor.user_id], { type: "project.changed", project_id: projectId });
+      if (deps.onProjectCreated) await deps.onProjectCreated(project);
+      return project;
     },
 
-    async patchTodo(actor: Actor, teamId: string, todoId: string, input: unknown): Promise<Todo> {
-      const team = await deps.assertAdmin(actor, teamId);
-      const body = PatchTodoRequestSchema.parse(input);
-      return store.withLock(`project:${teamId}`, async () => {
-        const plan = await latestPlan(teamId);
-        const current = await latestProgress(teamId);
-        if (!plan || !current) throw Errors.notFound();
-        const index = current.todos.findIndex((item) => item.id === todoId);
-        if (index < 0) throw Errors.notFound();
-        const prev = current.todos[index];
-        const nextTodo: Todo = {
-          ...prev,
-          ...(body.title !== undefined ? { title: body.title } : {}),
-          ...(body.requirements !== undefined ? { requirements: body.requirements } : {}),
-          ...(body.check_at ? { check_at: body.check_at } : {}),
-          ...(body.due_at ? { due_at: body.due_at } : {}),
-          ...(body.assignee ? { assignee: body.assignee } : {}),
-          ...(body.status ? { status: body.status } : {}),
-          history: [...prev.history, {
-            at: Math.floor(now() / 1000) * 1000,
-            by: "manager",
-            action: body.status ?? "update",
-            note: body.note ?? "",
-          }],
+    async renameProject(actor: Actor, projectId: string, raw: string): Promise<string> {
+      const name = parseName(raw);
+      const recipients = await store.withLock(`owner:${actor.user_id}`, () => store.withLock(`project:${projectId}`, async () => {
+        const project = await this.assertAdmin(actor, projectId);
+        if (project.name === name) return [];
+        await checkProjectName(project.team_id, name, projectId);
+        await saveProject({ ...project, name });
+        return project.members.map(m => m.user_id);
+      }));
+      if (recipients.length) deps.publish(recipients, { type: "project.changed", project_id: projectId });
+      return name;
+    },
+
+    async getProject(projectId: string): Promise<ProjectFile | null> {
+      return readProject(projectId);
+    },
+
+    async addMember(projectId: string, user: { user_id: string; display_name: string }): Promise<void> {
+      const saved = await store.withLock(`project:${projectId}`, async () => {
+        const project = await readProject(projectId);
+        if (!project) throw Errors.notFound();
+        const displayName = parseName(user.display_name);
+        if (project.members.some((item) => item.user_id === user.user_id)) throw Errors.invalidRequest("已在项目中");
+        if (project.members.some((item) => item.display_name === displayName)) throw Errors.invalidRequest("成员名称已存在");
+        const admin = project.members.find((item) => item.is_admin);
+        const nextProject: ProjectFile = {
+          ...project,
+          former_members: project.former_members.filter(m => m.user_id !== user.user_id),
+          members: [...project.members, { user_id: user.user_id, display_name: displayName, is_admin: false, avatar_enabled: false }],
         };
-        if (body.requirements !== undefined && textUnits(body.requirements) > MAX_REQUIREMENTS_UNITS) {
-          throw Errors.invalidRequest(REQUIREMENTS_LIMIT_MSG);
+        const conversations = await readConversations(projectId);
+        const group = conversations.find((item) => item.type === "group");
+        if (!group) throw Errors.notFound();
+        const next = conversations.map((item) => item.conversation_id === group.conversation_id
+          ? { ...item, participants: [...item.participants, memberPart(user.user_id)] }
+          : item);
+        const active = new Set(nextProject.members.map(m => m.user_id));
+        for (const conv of next) {
+          if (conv.closed && conv.participants.every(p => !p.member_id || active.has(p.member_id))) conv.closed = false;
         }
-        const milestone = plan.milestones.find((item) => item.id === nextTodo.milestone_id);
-        if (!milestone) throw Errors.invalidRequest("TODO 的 milestone 不存在");
-        if (nextTodo.due_at > milestone.deadline) {
-          throw Errors.invalidRequest("TODO 截止时间晚于 milestone DDL");
-        }
-        if (nextTodo.status !== "done" && nextTodo.status !== "cancelled" && !memberIds(team).includes(nextTodo.assignee)) {
-          throw Errors.invalidRequest("TODO 负责人不是当前成员");
-        }
-        const next = ProgressSchema.parse({
-          ...current,
-          todos: current.todos.map((item, itemIndex) => (itemIndex === index ? nextTodo : item)),
+        if (!memberManagerDm(next, user.user_id)) next.push({
+          conversation_id: newConversationId(projectId),
+          project_id: projectId,
+          type: "manager_dm",
+          participants: [memberPart(user.user_id), managerPart()],
+          readonly_viewers: admin ? [admin.user_id] : [],
+          closed: false,
         });
-        await store.writeJson(`teams/${teamId}/progress/v${current.version}.json`, next);
-        if (nextTodo.status === "open" || nextTodo.status === "rejected") {
-          const reassigned = body.assignee !== undefined && body.assignee !== prev.assignee;
-          const specChanged = (body.title !== undefined && body.title !== prev.title)
-            || (body.requirements !== undefined && body.requirements !== prev.requirements)
-            || (body.due_at !== undefined && body.due_at !== prev.due_at);
-          const rejected = body.status === "rejected" && (prev.status !== "rejected" || Boolean(body.note?.trim()));
-          const reopened = body.status === "open" && prev.status !== "open" && prev.status !== "rejected";
-          if (reassigned || specChanged || rejected || reopened) {
-            const briefs = await readBriefs(teamId);
-            const oldState = briefs.todos[todoId];
-            const reason: TodoBriefReason = rejected ? "rejected" : (reassigned || (reopened && oldState?.assignee !== nextTodo.assignee)) ? "assigned" : "updated";
-            briefs.todos[todoId] = {
-              rev: (oldState?.rev ?? 0) + 1,
-              assignee: nextTodo.assignee,
-              reason,
-              updated_at: now(),
-              delivered: oldState ? { ...oldState.delivered } : {},
-            };
-            await writeBriefs(teamId, briefs);
-          }
-        }
-        deps.publish(memberIds(team), { type: "project.changed", team_id: teamId });
-        return nextTodo;
+        if (!selfAvatarConversation(next, user.user_id)) next.push({
+          conversation_id: newConversationId(projectId),
+          project_id: projectId,
+          type: "avatar_dm",
+          participants: [memberPart(user.user_id), avatarPart(user.user_id)],
+          readonly_viewers: [],
+          closed: false,
+        });
+        await saveProject(nextProject);
+        await store.writeJson(`projects/${projectId}/conversations.json`, { conversations: next });
+        return { groupId: group.conversation_id, memberIds: nextProject.members.map((item) => item.user_id), displayName };
+      });
+      await deps.appendSystem(saved.groupId, `${saved.displayName} 已加入项目`);
+      deps.publish(saved.memberIds, { type: "member.changed", project_id: projectId });
+      if (deps.onMemberAdded) await deps.onMemberAdded(projectId, user.user_id);
+    },
+
+    async setStatus(projectId: string, status: ProjectFile["status"]): Promise<void> {
+      await store.withLock(`project:${projectId}`, async () => {
+        const current = await readProject(projectId);
+        if (!current) throw Errors.notFound();
+        if (current.status === status) return;
+        await saveProject(ProjectFileSchema.parse({ ...current, status }));
       });
     },
 
-    async setMilestoneStatus(actor: Actor, teamId: string, milestoneId: string, status: "done" | "missed"): Promise<ProgressFile> {
-      const team = await deps.assertAdmin(actor, teamId);
-      return store.withLock(`project:${teamId}`, async () => {
-        const plan = await latestPlan(teamId);
-        const current = await latestProgress(teamId);
-        if (!plan || !current) throw Errors.notFound();
-        if (!plan.milestones.some((item) => item.id === milestoneId)) throw Errors.notFound();
-        if (!current.milestone_states[milestoneId]) throw Errors.invalidRequest("milestone 状态与计划书不一致");
-        const next = ProgressSchema.parse({
-          ...current,
-          milestone_states: { ...current.milestone_states, [milestoneId]: status },
-        });
-        await store.writeJson(`teams/${teamId}/progress/v${current.version}.json`, next);
-        const ids = memberIds(team);
-        const allDone = plan.milestones.every((item) => next.milestone_states[item.id] === "done");
-        if (allDone && team.status !== TEAM_ACCEPTING) {
-          await deps.setStatus(teamId, TEAM_ACCEPTING);
-          const dm = adminConversation(team, await deps.listConversations(teamId));
-          if (!dm) throw Errors.notFound();
-          await deps.appendSystem(dm.conversation_id, "全部 milestone 已完成，请管理员验收");
-          deps.publish(ids, { type: "team.changed", team_id: teamId });
-        }
-        deps.publish(ids, { type: "project.changed", team_id: teamId });
-        return next;
+    async setInvites(actor: Actor, projectId: string, inviteIds: string[]) {
+      await store.withLock(`project:${projectId}`, async () => {
+        const row = await this.assertAdmin(actor, projectId);
+        await saveProject({ ...row, invite_ids: inviteIds });
       });
+      deps.publish([actor.user_id], { type: "member.changed", project_id: projectId });
     },
 
-    async submitForSender(teamId: string, userId: string, fileIds: string[]): Promise<boolean> {
-      if (!fileIds.length) return false;
-      return store.withLock(`project:${teamId}`, async () => {
-        const current = await latestProgress(teamId);
-        if (!current) return false;
-        const hits = current.todos.filter((item) => item.assignee === userId && (item.status === "open" || item.status === "rejected"));
-        if (hits.length !== 1) return false;
-        const target = hits[0];
-        const next = ProgressSchema.parse({
-          ...current,
-          todos: current.todos.map((item) => item.id === target.id ? {
-            ...item,
-            status: "submitted",
-            files: [...item.files, ...fileIds.filter((id) => !item.files.includes(id))],
-            history: [...item.history, {
-              at: Math.floor(now() / 1000) * 1000,
-              by: userId,
-              action: "submitted",
-              note: "",
-            }],
-          } : item),
-        });
-        await store.writeJson(`teams/${teamId}/progress/v${current.version}.json`, next);
-        const team = await deps.listFor({ user_id: userId, display_name: "", is_admin: false, team_id: teamId });
-        const ids = team.find((item) => item.team.team_id === teamId)?.team.members.map((item) => item.user_id) ?? [];
-        deps.publish(ids.length ? ids : [userId], { type: "project.changed", team_id: teamId });
-        return true;
-      });
+    async assertAdmin(actor: Actor, projectId: string): Promise<ProjectFile> {
+      if (!actor.is_admin) throw Errors.forbidden();
+      const project = await readProject(projectId);
+      if (!project) throw Errors.notFound();
+      if (!inScope(actor, project)) throw Errors.forbidden();
+      return project;
     },
 
-    async pendingBriefs(teamId: string, userId: string): Promise<PendingBrief[]> {
-      if (!userId) return [];
-      const [progress, briefs] = await Promise.all([latestProgress(teamId), readBriefs(teamId)]);
-      if (!progress) return [];
-      const out: PendingBrief[] = [];
-      for (const todo of progress.todos) {
-        if (todo.assignee !== userId) continue;
-        if (todo.status !== "open" && todo.status !== "rejected") continue;
-        const state = briefs.todos[todo.id];
-        if (!state || (state.delivered[userId] ?? 0) >= state.rev) continue;
-        out.push({
-          type: "todo_brief",
-          todo_id: todo.id,
-          rev: state.rev,
-          reason: state.reason,
-          milestone_id: todo.milestone_id,
-          title: todo.title,
-          requirements: todo.requirements,
-          status: todo.status,
-          due_at: todo.due_at,
-          at: state.updated_at,
-        });
+    async assertMember(projectId: string, userId: string): Promise<{ user_id: string; display_name: string }> {
+      const project = await readProject(projectId);
+      if (!project) throw Errors.notFound();
+      const member = project.members.find((item) => item.user_id === userId);
+      if (!member) throw Errors.invalidRequest("不是该项目成员");
+      if (member.is_admin) throw Errors.forbidden();
+      return { user_id: member.user_id, display_name: member.display_name };
+    },
+
+    async adminOf(projectId: string): Promise<string | null> {
+      const project = await readProject(projectId);
+      return project?.members.find((item) => item.is_admin)?.user_id ?? null;
+    },
+
+    async roster(): Promise<{ project_id: string; user_ids: string[] }[]> {
+      const ids = catalog.keys();
+      const out: { project_id: string; user_ids: string[] }[] = [];
+      for (const projectId of ids) {
+        const project = await readProject(projectId);
+        if (project) out.push({ project_id: projectId, user_ids: project.members.map((item) => item.user_id) });
       }
       return out;
     },
 
-    async ackBriefs(teamId: string, userId: string, acked: Record<string, number>): Promise<void> {
-      const entries = Object.entries(acked).filter(([, rev]) => Number.isInteger(rev) && rev > 0);
-      if (!userId || !entries.length) return;
-      await store.withLock(`project:${teamId}`, async () => {
-        const briefs = await readBriefs(teamId);
-        let changed = false;
-        for (const [todoId, rev] of entries) {
-          const state = briefs.todos[todoId];
-          if (!state) continue;
-          const nextDelivered = Math.min(rev, state.rev);
-          if (nextDelivered <= (state.delivered[userId] ?? 0)) continue;
-          state.delivered[userId] = nextDelivered;
-          changed = true;
+    async restore(): Promise<void> {
+      for (const id of await store.listDir("projects")) {
+        if (await readProject(id)) await ensureReads(id);
+      }
+    },
+
+    async stop(): Promise<void> {
+      for (const handle of flushTimers.values()) cancel(handle);
+      flushTimers.clear();
+      await Promise.all([...dirty].map(flushReads));
+    },
+
+    async avatarOf(projectId: string, userId: string): Promise<{ enabled: boolean; display_name: string } | null> {
+      const project = await readProject(projectId);
+      const member = project?.members.find((item) => item.user_id === userId);
+      if (!member) return null;
+      return { enabled: member.avatar_enabled, display_name: member.display_name };
+    },
+
+    async setAgentEnabled(actor: Actor, projectId: string, enabled: boolean): Promise<{ enabled: boolean; changed: boolean }> {
+      const saved = await store.withLock(`project:${projectId}`, async () => {
+        const project = await readProject(projectId);
+        if (!project) throw Errors.notFound();
+        const self = project.members.find((item) => item.user_id === actor.user_id);
+        if (!self) throw Errors.forbidden();
+        if (!inScope(actor, project)) throw Errors.forbidden();
+        if (actor.is_admin) {
+          if (project.manager_enabled === enabled) {
+            return { kind: "manager" as const, enabled, changed: false, ownerId: project.owner_id, memberIds: [] as string[] };
+          }
+          await saveProject({ ...project, manager_enabled: enabled });
+          return {
+            kind: "manager" as const,
+            enabled,
+            changed: true,
+            ownerId: project.owner_id,
+            memberIds: project.members.map((item) => item.user_id),
+          };
         }
-        if (changed) await writeBriefs(teamId, briefs);
+        if (self.avatar_enabled === enabled) {
+          return { kind: "avatar" as const, enabled, changed: false, ownerId: actor.user_id, memberIds: [] as string[] };
+        }
+        const members = project.members.map((item) => (
+          item.user_id === actor.user_id ? { ...item, avatar_enabled: enabled } : item
+        ));
+        await saveProject({ ...project, members });
+        return {
+          kind: "avatar" as const,
+          enabled,
+          changed: true,
+          ownerId: actor.user_id,
+          memberIds: members.map((item) => item.user_id),
+        };
+      });
+      if (!saved.changed) return { enabled: saved.enabled, changed: false };
+      deps.publish(saved.memberIds, { type: saved.kind === "avatar" ? "member.changed" : "project.changed", project_id: projectId });
+      if (!enabled && !deps.provision) {
+        await reportAgentStatus({ project_id: projectId, agent_type: saved.kind, owner_id: saved.ownerId, status: "idle" });
+      }
+      if (deps.onAgentEnabled) await deps.onAgentEnabled(projectId, saved.ownerId, saved.kind, enabled);
+      return { enabled, changed: true };
+    },
+
+    async openConversation(actor: Actor, projectId: string, input: { type: "member_dm" | "avatar_dm" | "manager_avatar"; peer: string }): Promise<Conversation> {
+      const saved = await store.withLock(`project:${projectId}`, async () => {
+        const project = await readProject(projectId);
+        if (!project) throw Errors.notFound();
+        const self = project.members.find((item) => item.user_id === actor.user_id);
+        if (!self) throw Errors.forbidden();
+        const peer = project.members.find((item) => item.user_id === input.peer);
+        if (!peer) throw Errors.invalidRequest("对方不是该项目成员");
+        const conversations = await readConversations(projectId);
+        const foundOf = (type: Conversation["type"], ids: string[]) => conversations.find((item) => {
+          if (item.type !== type) return false;
+          const have = item.participants.flatMap((part) => part.member_id ? [part.member_id] : []);
+          return sameMembers(have, ids);
+        });
+        if (input.type === "member_dm") {
+          if (input.peer === actor.user_id) throw Errors.invalidRequest("不能和自己私聊");
+          const found = foundOf("member_dm", [actor.user_id, input.peer]);
+          if (found) return { conv: found, notify: [] as string[] };
+          const conv: Conversation = {
+            conversation_id: newConversationId(projectId),
+            project_id: projectId,
+            type: "member_dm",
+            participants: [memberPart(actor.user_id), memberPart(input.peer)],
+            readonly_viewers: [],
+            closed: false,
+          };
+          await store.writeJson(`projects/${projectId}/conversations.json`, { conversations: [...conversations, conv] });
+          return { conv, notify: [actor.user_id, input.peer] };
+        }
+        if (!peer.avatar_enabled) throw Errors.invalidRequest("avatar 未启用");
+        if (input.type === "avatar_dm") {
+          if (input.peer === actor.user_id) throw Errors.invalidRequest("不能和自己的 avatar 私聊");
+          const found = conversations.find((item) => item.type === "avatar_dm"
+            && item.participants.some((part) => part.kind === "member" && part.member_id === actor.user_id)
+            && item.participants.some((part) => part.kind === "avatar" && part.member_id === input.peer));
+          if (found) return { conv: found, notify: [] as string[] };
+          const conv: Conversation = {
+            conversation_id: newConversationId(projectId),
+            project_id: projectId,
+            type: "avatar_dm",
+            participants: [memberPart(actor.user_id), avatarPart(input.peer)],
+            readonly_viewers: [input.peer],
+            closed: false,
+          };
+          await store.writeJson(`projects/${projectId}/conversations.json`, { conversations: [...conversations, conv] });
+          return { conv, notify: [actor.user_id, input.peer] };
+        }
+        const ownerOpen = !self.is_admin && input.peer === actor.user_id;
+        if (!self.is_admin && !ownerOpen) throw Errors.forbidden();
+        const found = foundOf("manager_avatar", [input.peer]);
+        if (found) return { conv: found, notify: [] as string[] };
+        const adminId = project.members.find((item) => item.is_admin)?.user_id;
+        const viewers = [...new Set([adminId, input.peer].filter((id): id is string => Boolean(id)))];
+        const conv: Conversation = {
+          conversation_id: newConversationId(projectId),
+          project_id: projectId,
+          type: "manager_avatar",
+          participants: [managerPart(), avatarPart(input.peer)],
+          readonly_viewers: viewers,
+          closed: false,
+        };
+        await store.writeJson(`projects/${projectId}/conversations.json`, { conversations: [...conversations, conv] });
+        return { conv, notify: viewers };
+      });
+      if (saved.notify.length) deps.publish(saved.notify, { type: "project.changed", project_id: projectId });
+      return saved.conv;
+    },
+
+    async readSeq(userId: string, conversationId: string): Promise<number> {
+      const projectId = projectIdOf(conversationId);
+      if (!projectId) return 0;
+      const map = await ensureReads(projectId);
+      return map.get(userId)?.get(conversationId) ?? 0;
+    },
+
+    async markRead(actor: Actor, conversationId: string, seq: number): Promise<number> {
+      const conv = await this.getConversation(conversationId);
+      if (!conv) throw Errors.notFound();
+      if (!canRead(actor, conv)) throw Errors.forbidden();
+      if (!Number.isInteger(seq) || seq < 1) throw Errors.invalidRequest("seq 无效");
+      let changed = false;
+      const next = await store.withLock(`reads:${conv.project_id}`, async () => {
+        const map = await loadReads(conv.project_id);
+        const mine = map.get(actor.user_id) ?? new Map<string, number>();
+        map.set(actor.user_id, mine);
+        const current = mine.get(conversationId) ?? 0;
+        if (seq <= current) return current;
+        mine.set(conversationId, seq);
+        dirty.add(conv.project_id);
+        changed = true;
+        return seq;
+      });
+      if (changed) {
+        scheduleFlush(conv.project_id);
+        deps.publish([actor.user_id], { type: "read.updated", project_id: conv.project_id, conversation_id: conversationId, seq });
+      }
+      return next;
+    },
+
+    async renameMember(actor: Actor, projectId: string, userId: string, displayName: string): Promise<string> {
+      if (!actor.is_admin) throw Errors.forbidden();
+      const name = parseName(displayName);
+      const memberIds = await store.withLock(`project:${projectId}`, async () => {
+        const project = await readProject(projectId);
+        if (!project) throw Errors.notFound();
+        if (!inScope(actor, project)) throw Errors.forbidden();
+        const target = project.members.find((item) => item.user_id === userId);
+        if (!target) throw Errors.invalidRequest("不是该项目成员");
+        if (target.display_name === name) return null;
+        if (project.members.some((item) => item.user_id !== userId && item.display_name === name)) {
+          throw Errors.invalidRequest("成员名称已存在");
+        }
+        const next = ProjectFileSchema.parse({
+          ...project,
+          members: project.members.map((item) => item.user_id === userId ? { ...item, display_name: name } : item),
+        });
+        await saveProject(next);
+        return next.members.map((item) => item.user_id);
+      });
+      if (memberIds) deps.publish(memberIds, { type: "member.changed", project_id: projectId });
+      return name;
+    },
+
+    async removeMember(actor: Actor, projectId: string, userId: string, leftTeam = false): Promise<void> {
+      await this.assertAdmin(actor, projectId);
+      const project = await readProject(projectId);
+      const target = project?.members.find((item) => item.user_id === userId);
+      if (!target) throw Errors.invalidRequest("不是该项目成员");
+      if (target.is_admin) throw Errors.forbidden();
+      await dropMember(projectId, userId, `${target.display_name} ${leftTeam ? "已退出团队" : "已被移除"}`);
+    },
+
+    async countOwned(ownerId: string): Promise<number> {
+      let count = 0;
+      for (const projectId of catalog.keys()) {
+        const project = await readProject(projectId);
+        if (project?.owner_id === ownerId) count += 1;
+      }
+      return count;
+    },
+
+    async deleteProject(actor: Actor, projectId: string): Promise<void> {
+      const project = await readProject(projectId);
+      if (!project) throw Errors.notFound();
+      if (!actor.is_admin || !inScope(actor, project)) throw Errors.forbidden();
+      await purge(project);
+    },
+
+    async purgeTeam(teamId: string): Promise<void> {
+      const owned: ProjectFile[] = [];
+      for (const projectId of catalog.keys()) {
+        const project = await readProject(projectId);
+        if (project?.team_id === teamId) owned.push(project);
+      }
+      for (const project of owned) await purge(project);
+    },
+
+    visibleTo,
+
+    withAccess<T>(actor: Actor, projectId: string, operation: () => Promise<T>) {
+      return lifetime.use(projectId, async () => {
+        const row = await readProject(projectId);
+        if (!row) throw Errors.notFound();
+        if (!inScope(actor, row) || !row.members.some(m => m.user_id === actor.user_id)) throw Errors.forbidden();
+        return operation();
       });
     },
 
-    async requestBrief(actor: Actor, teamId: string, todoId: string): Promise<{ todo_id: string; rev: number }> {
-      const row = (await deps.listFor(actor)).find((item) => item.team.team_id === teamId);
-      if (!row) throw Errors.notFound();
-      return store.withLock(`project:${teamId}`, async () => {
-        const team = await deps.getTeam(teamId);
-        const current = await latestProgress(teamId);
-        if (!team || !current) throw Errors.notFound();
-        const todo = current.todos.find((item) => item.id === todoId);
-        if (!todo) throw Errors.notFound();
-        const isOwner = actor.is_admin && team.owner_id === actor.user_id;
-        if (todo.assignee !== actor.user_id && !isOwner) throw Errors.forbidden();
-        if (todo.status !== "open" && todo.status !== "rejected") {
-          throw Errors.invalidRequest("当前 TODO 状态无需生成任务书");
-        }
-        if (todo.assignee === team.owner_id) {
-          if (!team.manager_enabled) throw Errors.invalidRequest("manager 未开启");
-        } else {
-          const assignee = team.members.find((item) => item.user_id === todo.assignee);
-          if (!assignee?.avatar_enabled) throw Errors.invalidRequest("avatar 未开启");
-        }
-        const briefs = await readBriefs(teamId);
-        const prev = briefs.todos[todoId];
-        const rev = (prev?.rev ?? 0) + 1;
-        briefs.todos[todoId] = {
-          rev,
-          assignee: todo.assignee,
-          reason: "manual",
-          updated_at: now(),
-          delivered: prev ? { ...prev.delivered } : {},
-        };
-        await writeBriefs(teamId, briefs);
-        deps.publish(memberIds(team), { type: "project.changed", team_id: teamId });
-        return { todo_id: todoId, rev };
-      });
+    async listFor(actor: Actor) {
+      const rows = [];
+      for (const id of [...byMember.get(actor.user_id) ?? []].sort()) {
+        const row = await visibleTo(actor, id);
+        if (row) rows.push(row);
+      }
+      return rows;
     },
   };
 }

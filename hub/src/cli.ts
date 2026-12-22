@@ -107,6 +107,7 @@ async function runInit(): Promise<void> {
       llm_url: need("LLM_URL"),
       llm_key: need("LLM_KEY"),
       llm_model: need("LLM_MODEL"),
+      llm_reasoning_effort: opt("LLM_REASONING_EFFORT"),
       llm_concurrency: need("LLM_CONCURRENCY"),
       agent_max_steps: need("AGENT_MAX_STEPS"),
     },
@@ -126,10 +127,9 @@ async function main(): Promise<void> {
       dataRoot: dataRoot(),
     });
     console.log(`监听 ${started.config.listen_host}:${started.port}`);
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve, reject) => {
       const halt = () => {
-        started.stop();
-        resolve();
+        started.stop().then(resolve, reject);
       };
       process.once("SIGTERM", halt);
       process.once("SIGINT", halt);
@@ -170,7 +170,7 @@ async function main(): Promise<void> {
       const name = args[0];
       if (!name) throw new Error("缺少管理员名称");
       const result = await control({ cmd: "admin.remove", name, yes: process.argv.includes("--yes") });
-      console.log(`已删除，包含 ${String(result.teams ?? 0)} 个 team`);
+      console.log(`已删除，包含 ${String(result.projects ?? 0)} 个项目`);
       return;
     }
     if (sub === "url") {

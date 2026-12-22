@@ -1,36 +1,33 @@
-import { agentOn, memberName, peerAgent, rowKey, unread } from "../derive";
+import { agentOn, memberName, rowKey, unread } from "../derive";
 import { useI18n } from "../i18n";
-import type { Conversation, HubInfo, Team } from "../types";
+import type { Conversation, Project } from "../types";
 import { Liquid } from "./Liquid";
 
 export function PeerTabs({
-  team,
+  project,
   conv,
-  hubs,
   onPick,
 }: {
-  team: Team | null;
+  project: Project | null;
   conv: Conversation | null;
-  hubs: HubInfo[];
   onPick: (which: "person" | "agent", peerId: string) => void;
 }) {
   const { locale, t } = useI18n();
-  if (!team || !conv) return null;
-  const key = rowKey(team, conv, hubs);
+  if (!project || !conv || conv.closed) return null;
+  const key = rowKey(project, conv);
   if (!key.startsWith("p:")) return null;
   const peerId = key.slice(2);
-  const kind = peerAgent(team, peerId);
-  const on = agentOn(team, peerId);
-  const person = (team.conversations || []).find((item) => item.type === "member_dm" && rowKey(team, item, hubs) === key);
-  const agent = (team.conversations || []).find((item) => item.type !== "member_dm" && rowKey(team, item, hubs) === key);
+  const on = agentOn(project, peerId);
+  const person = (project.conversations || []).find((item) => item.type === "member_dm" && rowKey(project, item) === key);
+  const agent = (project.conversations || []).find((item) => item.type !== "member_dm" && rowKey(project, item) === key);
   const personOn = conv.type === "member_dm";
-  const hint = kind === "manager" ? t("peer.managerOff") : t("peer.avatarOff");
-  const name = memberName(team, peerId, t);
-  const agentLabel = kind === "manager" ? "manager" : t("conv.memberAvatar", { name });
+  const hint = t("peer.avatarOff");
+  const name = memberName(project, peerId, t);
+  const agentLabel = t("conv.memberAvatar", { name });
   const personN = personOn ? 0 : (person ? unread(person) : 0);
   const agentN = personOn && agent ? unread(agent) : 0;
   return (
-    <Liquid id="peerTabs" label={t("peer.navLabel")} instantKey={`${team.team_id}:${peerId}:${name}:${locale}`}>
+    <Liquid id="peerTabs" label={t("peer.navLabel")} instantKey={`${project.projectKey}:${peerId}:${name}:${locale}`}>
       <button
         type="button"
         className={`peer-person${personOn ? " on" : ""}`}

@@ -31,8 +31,8 @@ async function json(port: number, path: string, opts: { method?: string; token?:
   return { status: response.status, payload };
 }
 
-describe("team chat", () => {
-  it("绑定后建 team、邀请、加入，成员的消息经长轮询到达管理员", async () => {
+describe("project chat", () => {
+  it("绑定后建 project、邀请、加入，成员的消息经长轮询到达管理员", async () => {
     const dir = await makeTempDir("chat-");
     const held: { server?: Server; dir: string } = { dir };
     cleanup.push(held);
@@ -42,10 +42,13 @@ describe("team chat", () => {
     const bound = await json(port, "/v1/bind", { method: "POST", body: { code: (await started.auth.createAdmin("管理员")).code } });
     expect(bound.status).toBe(200);
     const adminToken = String(bound.payload.access_token);
+    const createdTeam = await json(port, "/v1/teams", { method: "POST", token: adminToken, body: { name: "研发组" } });
+    expect(createdTeam.status).toBe(200);
+    const teamId = String(createdTeam.payload.team_id);
 
-    const created = await json(port, "/v1/teams", { method: "POST", token: adminToken, body: { name: "发布", utc_offset: 8 } });
+    const created = await json(port, `/v1/teams/${teamId}/projects`, { method: "POST", token: adminToken, body: { name: "发布", utc_offset: 8 } });
     expect(created.status).toBe(200);
-    const teamId = String(created.payload.team_id);
+    const projectId = String(created.payload.project_id);
     const conversations = created.payload.conversations as { conversation_id: string; type: string }[];
     const groupId = conversations.find((item) => item.type === "group")?.conversation_id ?? "";
 
@@ -54,10 +57,14 @@ describe("team chat", () => {
       token: adminToken,
       body: { display_name: "B" },
     });
+    expect((await json(port, `/v1/projects/${projectId}/members`, {
+      method: "POST", token: adminToken, body: { invite_ids: [invited.payload.invite_id] },
+    })).status).toBe(200);
     expect(invited.status).toBe(200);
     const inviteCode = codeOf(String(invited.payload.url));
     const inviteHtml = await (await fetch(`http://127.0.0.1:${port}/invite/${inviteCode}`)).text();
-    expect(inviteHtml).toContain("发布");
+    expect(inviteHtml).toContain("所属团队：研发组");
+    expect(inviteHtml).not.toContain("发布");
     expect(inviteHtml).toContain("邀请链接");
     expect(inviteHtml).toContain("/ui/join");
     const joined = await json(port, "/v1/join", { method: "POST", body: { code: inviteCode } });
@@ -80,7 +87,7 @@ describe("team chat", () => {
     const listed = await json(port, `/v1/conversations/${groupId}/messages?since_seq=0`, { token: adminToken });
     expect(listed.status).toBe(200);
     const messages = listed.payload.messages as { text: string; kind: string }[];
-    expect(messages.map((item) => item.text)).toEqual(["B 已加入 team", "你好"]);
+    expect(messages.map((item) => item.text)).toEqual(["B 已加入项目", "你好"]);
 
     const spoken = await json(port, `/v1/conversations/${groupId}/messages`, {
       method: "POST",

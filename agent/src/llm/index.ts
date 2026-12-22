@@ -91,6 +91,7 @@ export function createLlm(config: AgentConfig) {
         const res = await client.chat.completions.create(
           {
             model: config.llm_model,
+            reasoning_effort: config.llm_reasoning_effort as OpenAI.ReasoningEffort | undefined,
             messages,
             tools: tools.length ? tools : undefined,
           },
@@ -122,6 +123,7 @@ export async function loadAgentConfig(root: string): Promise<AgentConfig> {
     llm_url: String(raw.llm_url).replace(/\/+$/, ""),
     llm_key: String(raw.llm_key),
     llm_model: String(raw.llm_model),
+    llm_reasoning_effort: raw.llm_reasoning_effort?.trim() || undefined,
     llm_concurrency: positive(raw.llm_concurrency, 1),
     max_steps: maxSteps,
     backoff_base_seconds: positive(raw.backoff_base_seconds, 30),

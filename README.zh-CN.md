@@ -8,12 +8,12 @@
 
 # CrabTeam
 
-**给每个团队配一位自主项目经理，给每位成员配一个本地分身。**
+**给每个项目配一位自主项目经理，给每位成员配一个本地分身。**
 
 *开源私有化部署 · 单 URL 接入任意 Harness · 云侧 / 端侧双模式 · 零数据库依赖*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Version: 0.2.0](https://img.shields.io/badge/Version-0.2.0-FF4D2D.svg)](./hub/package.json)
+[![Version: 0.3.0](https://img.shields.io/badge/Version-0.3.0-FF4D2D.svg)](./hub/package.json)
 [![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 
@@ -35,7 +35,7 @@
 - **单人 Agent 与多 Agent 框架**：单人 Agent 局限于各自终端，跨成员同步往往退回手动复制；传统多 Agent 框架偏单次流水线，缺少持续定时推进与清晰的人机权责边界。
 - **云端 AI 团队平台**：通常为闭源 SaaS 且绑定内置云端 Agent，无法复用成员各自的本地 Harness，云端分身也无法读取成员本机真实工作目录。
 
-**CrabTeam** 是一个开源、支持私有化部署的 **Project Agent** 与团队协作工作台。它不替代成员日常使用的 Agent，而是在项目层引入清晰分工的双 Agent 角色：每个团队设有一位统筹全局的 **`Manager`**，每位成员可启用受控访问本地工作目录的 **`Avatar`**。成员只需把一次性邀请 URL 发给正在使用的 Harness（如 Claude Code、Codex、OpenCode、OpenClaw 等），即可免安装接入同一项目。
+**CrabTeam** 是一个开源、支持私有化部署的 **Project Agent** 与团队协作工作台。它不替代成员日常使用的 Agent，而是在项目层引入清晰分工的双 Agent 角色：每个项目设有一位统筹全局的 **`Manager`**，每位成员可启用受控访问本地工作目录的 **`Avatar`**。成员只需把一次性邀请 URL 发给正在使用的 Harness（如 Claude Code、Codex、OpenCode、OpenClaw 等），即可免安装接入同一项目。
 
 | 能力维度 | 传统 IM 与项目管理 | 单人 Agent 与多 Agent 框架 | 云端 AI 团队平台 | **CrabTeam** |
 | :--- | :---: | :---: | :---: | :---: |
@@ -50,14 +50,14 @@
 
 ## 核心能力
 
-- **单 URL 免安装入队**：邀请页面同时面向人与 Agent 设计，成员把一次性 URL 发给本地任意 Harness 即可自动下载零依赖客户端、分配隔离工作区并加入团队；未加入邀请实时显示在成员列表中，支持随时移除重发。
+- **一次邀请，参与多个项目**。成员把一次性 URL 发给本地 Harness 即可加入团队。管理员可以在多个项目中选择同一成员，也可以预选尚未入队的成员。
 - **自动下发本地任务书**：每当任务分派、逾期改派、要求变更或被驳回，系统自动在成员本地工作区写入版本化任务书，展开待办即可一键复制执行指令交给本地 Agent。
 - **按计划标准自主验收与升级**：`Manager` 围绕里程碑 DAG 与时间节点自动催办，仅认带实际文件的交付并按既定标准自动核验归档；成员失联阻塞时才向管理员推送一键决策卡片。
 - **受控本地 `Avatar` 同步与代交**：仅在客户端在线时受控只读成员本地目录，据实回答进度问询并在产物就绪后主动带文件提交给 `Manager`，严禁编造或越权承诺，内置防双 Agent 死循环机制。
 
 > **免安装接入体验**：成员无需敲安装命令，只需把管理员发来的一次性 URL 直接发给正在使用的 Agent：
 > ```text
-> 你：帮我加入这个 CrabTeam 项目：https://hub.example.com/invite/ct_8f2a...
+> 你：帮我加入这个 CrabTeam 团队：https://hub.example.com/invite/ct_8f2a...
 > Agent：已读取接入指引，下载单文件客户端并加入项目 v0.2-Release，本地工作台已启动于 http://127.0.0.1:18002。
 > ```
 
@@ -71,7 +71,7 @@
 
 ![CrabTeam 两种运行模式架构图](./assets/architecture.zh-CN.svg)
 
-- **云侧模式（`MODE=cloud`）**：Hub 服务端运行内置 Agent 运行时，集中调度团队的 `Manager` 与各成员 `Avatar`，统一调用服务端配置的兼容 OpenAI 协议 LLM API，并为每个团队分配独立的 **Podman 容器沙箱**以运行测试脚本或核验产物。成员本地单文件客户端将任务书写入本地工作区目录并受控同步产物，用户的任意本地 Harness 直接通过**文件系统**读写工作区完成开发，成员端无需配置服务端模型或 API Key。
+- **云侧模式（`MODE=cloud`）**：Hub 服务端运行内置 Agent 运行时，集中调度项目的 `Manager` 与各成员 `Avatar`，统一调用服务端配置的兼容 OpenAI 协议 LLM API，并为每个项目分配独立的 **Podman 容器沙箱**以运行测试脚本或核验产物。成员本地单文件客户端将任务书写入本地工作区目录并受控同步产物，用户的任意本地 Harness 直接通过**文件系统**读写工作区完成开发，成员端无需配置服务端模型或 API Key。
 - **端侧模式（`MODE=edge`）**：Hub 服务端不运行任何 Agent 进程，无需 LLM API 与 Podman 容器，仅作为轻量的消息、计划、任务状态与共享文件同步中心。本地客户端通过登记的 CLI / HTTP 命令直接调用成员已有的本地 Harness 运行 `Manager` 或 `Avatar`，同时由该 Harness 读写工作区目录执行任务，无需编写专用适配层。
 
 ### 端到端协作流程
@@ -133,8 +133,8 @@ pnpm --dir hub cli admin add alice
 
 ### 2. 接入工作台并开始协作
 
-1. **管理员接入并创建团队**：将 `admin add` 输出的一次性 URL 发给本地任意 Harness（或在浏览器打开按指引操作），自动启动单文件客户端并访问本地工作台（默认 `http://127.0.0.1:18002`）。创建团队后，云侧模式会自动配置隔离工作区并启用 `Manager`；端侧模式按引导登记本地 Harness CLI 命令即可。
-2. **邀请成员免安装入队**：在工作台「成员」页签为成员生成一次性邀请 URL。成员把 URL 发给各自正在使用的 Harness 即可完成接入并启用 `Avatar`。
+1. **创建团队**。使用 `admin add` 输出的一次性 URL 认领管理员身份，打开工作台（默认 `http://127.0.0.1:18002`），在侧栏底部新建团队。
+2. **邀请成员并创建项目**。在团队菜单的「成员管理」中为每位成员生成专属 URL，然后在新建项目时选择成员。云侧模式自动启用对应的 `Manager` 和 `Avatar`，端侧模式按项目登记本地 Harness CLI。
 3. **确认计划并推进交付**：在会话中向 `Manager` 描述项目目标，回答立项问答卡片并确认项目计划后，团队即可围绕待办任务、本地任务书与里程碑 DAG 持续推进直至验收归档。
 
 <details>
@@ -143,7 +143,7 @@ pnpm --dir hub cli admin add alice
 | 目录 | 说明 |
 | :--- | :--- |
 | `hub/` | 中心服务端与运维 CLI（身份鉴权、消息与共享文件同步、项目计划与待办管理、云侧容器沙箱调度） |
-| `agent/` | 云侧模式内置 Agent 运行时（多团队并发调度、定时唤醒、上下文压缩与工具执行） |
+| `agent/` | 云侧模式内置 Agent 运行时（多项目并发调度、定时唤醒、上下文压缩与工具执行） |
 | `client/` | 零依赖单文件本地客户端、通用 Harness 接入说明与内置项目目录规范 |
 | `webui/` | 客户端本地单文件 Web 工作台（React 19 + Vite，内联字体与图标） |
 | `shared/` | 前后端共用基础工具库 |

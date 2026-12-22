@@ -10,7 +10,7 @@ import {
   shortDay,
 } from "../derive";
 import { useI18n, type TranslateFn } from "../i18n";
-import type { HubInfo, Milestone, PlanDoc, ProjectView, Team, Todo } from "../types";
+import type { HubInfo, Milestone, PlanDoc, ProgressView, Project, Todo } from "../types";
 import { Wait } from "../wait";
 
 function levelOf(items: Milestone[]): Record<string, number> {
@@ -197,7 +197,9 @@ function Dag({
           const tx = at.x + 44;
           return (
             <g key={item.id} className={`nd s-${st}`}>
-              <rect x={at.x} y={at.y} width={W} height={at.h} rx={14} />
+              <foreignObject x={at.x} y={at.y} width={W} height={at.h} aria-hidden="true">
+                <div className="milestone-frame" />
+              </foreignObject>
               <circle className="ring-bg" cx={cx} cy={cy} r={11} />
               <circle className="ring" cx={cx} cy={cy} r={11} strokeDasharray={`${C * pr} ${C}`} transform={`rotate(-90 ${cx} ${cy})`} />
               <text x={tx} y={at.y + info.firstTitleY}>
@@ -219,18 +221,18 @@ function Dag({
 }
 
 export function ProjectTab({
-  team,
-  hubs,
   project,
-  projectLoaded,
+  hubs,
+  overview,
+  overviewLoaded,
   version,
   draftVersion,
   onError,
 }: {
-  team: Team;
+  project: Project;
   hubs: HubInfo[];
-  project: ProjectView | undefined;
-  projectLoaded: boolean;
+  overview: ProgressView | undefined;
+  overviewLoaded: boolean;
   version: number;
   draftVersion: number;
   onError: (err: unknown) => void;
@@ -244,12 +246,12 @@ export function ProjectTab({
 
   useEffect(() => {
     setVer(version);
-  }, [team.team_id, version]);
+  }, [project.projectKey, version]);
 
-  const latest = project?.plan ?? null;
+  const latest = overview?.plan ?? null;
   const targetVer = ver || latest?.version || draftVersion || 0;
-  const needFetch = Boolean(projectLoaded && targetVer > 0 && (!latest || targetVer !== latest.version));
-  const fetchKey = needFetch ? `${team.team_id}:${targetVer}` : "";
+  const needFetch = Boolean(overviewLoaded && targetVer > 0 && (!latest || targetVer !== latest.version));
+  const fetchKey = needFetch ? `${project.projectKey}:${targetVer}` : "";
 
   useEffect(() => {
     if (!fetchKey || !targetVer) {
@@ -258,7 +260,7 @@ export function ProjectTab({
     }
     let stop = false;
     setWait(true);
-    getPlan(team.team_id, targetVer).then((doc) => {
+    getPlan(project.projectKey, targetVer).then((doc) => {
       if (!stop) setFetched({ key: fetchKey, doc });
     }).catch((err: unknown) => {
       if (!stop) report.current(err);
@@ -266,9 +268,9 @@ export function ProjectTab({
       if (!stop) setWait(false);
     });
     return () => { stop = true; };
-  }, [team.team_id, targetVer, fetchKey]);
+  }, [project.projectKey, targetVer, fetchKey]);
 
-  if (!projectLoaded || (needFetch && wait && fetched?.key !== fetchKey)) {
+  if (!overviewLoaded || (needFetch && wait && fetched?.key !== fetchKey)) {
     return <div className="tab-pad" aria-busy="true"><Wait on /></div>;
   }
 
@@ -278,7 +280,7 @@ export function ProjectTab({
       <div className="pj-empty">
         <i className="ph ph-target" aria-hidden="true" />
         <b>{t("project.noPlan")}</b>
-        <p>{isAdmin(team, hubs) ? t("project.noPlanAdmin") : t("project.noPlanMember")}</p>
+        <p>{isAdmin(project, hubs) ? t("project.noPlanAdmin") : t("project.noPlanMember")}</p>
       </div>
     );
   }
@@ -286,8 +288,8 @@ export function ProjectTab({
   const isDraft = hero.status === "draft" || (!latest && targetVer > 0) || Boolean(latest && targetVer > (latest.version || 0));
   const graph = latest && !isDraft ? latest : hero;
   const milestones = graph.milestones || [];
-  const states = project?.progress?.milestone_states || {};
-  const todos = project?.progress?.todos || [];
+  const states = overview?.progress?.milestone_states || {};
+  const todos = overview?.progress?.todos || [];
   const officialCount = latest?.version || 0;
   const shown = targetVer || hero.version || 1;
   const dels = deliverablesOf(hero);
@@ -295,7 +297,7 @@ export function ProjectTab({
   const pc = milestones.length
     ? Math.round(milestones.reduce((sum, item) => sum + progressOf(item.id, states, todos), 0) / milestones.length * 100)
     : 0;
-  const lateN = todos.filter((item) => isLate(item, team.utc_offset)).length;
+  const lateN = todos.filter((item) => isLate(item, project.utc_offset)).length;
 
   return (
     <div className="pj">
@@ -327,7 +329,7 @@ export function ProjectTab({
             </>
           ) : null}
         </div>
-        <h3>{hero.name || team.name}</h3>
+        <h3>{hero.name || project.name}</h3>
         {hero.description ? <p>{hero.description}</p> : (isDraft && hero.change_note ? <p>{hero.change_note}</p> : null)}
         {dels.length ? (
           <ul className="pj-dels">
@@ -347,15 +349,15 @@ export function ProjectTab({
         <div className="kpis">
           <div className="kpi"><small>{t("feed.milestone")}</small><b>{milestones.length}</b></div>
           <div className="kpi"><small>{t("feed.requiredDeliverables")}</small><b>{(hero.required_deliverables || []).length}</b></div>
-          <div className="kpi"><small>{t("project.ddlLeft")}</small><b>{daysLeft(deadline, team.utc_offset, t)}</b></div>
-          <div className="kpi"><small>{t("project.ddl")}</small><b>{fmtDue(deadline, team.utc_offset, t)}</b></div>
+          <div className="kpi"><small>{t("project.ddlLeft")}</small><b>{daysLeft(deadline, project.utc_offset, t)}</b></div>
+          <div className="kpi"><small>{t("project.ddl")}</small><b>{fmtDue(deadline, project.utc_offset, t)}</b></div>
         </div>
       ) : (
         <div className="kpis">
           <div className="kpi"><small>{t("project.totalProgress")}</small><b>{pc}%</b></div>
           <div className={`kpi${lateN ? " red" : ""}`}><small>{t("project.overdueTodos")}</small><b>{lateN}</b></div>
-          <div className="kpi"><small>{t("project.ddlLeft")}</small><b>{daysLeft(deadline, team.utc_offset, t)}</b></div>
-          <div className="kpi"><small>{t("project.ddl")}</small><b>{fmtDue(deadline, team.utc_offset, t)}</b></div>
+          <div className="kpi"><small>{t("project.ddlLeft")}</small><b>{daysLeft(deadline, project.utc_offset, t)}</b></div>
+          <div className="kpi"><small>{t("project.ddl")}</small><b>{fmtDue(deadline, project.utc_offset, t)}</b></div>
         </div>
       )}
       {milestones.length ? (

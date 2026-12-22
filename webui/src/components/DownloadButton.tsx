@@ -4,13 +4,13 @@ import { useDelayed } from "../wait";
 
 export function DownloadButton({
   className,
-  iconOnly,
+  variant = "both",
   label,
   onDownload,
   onError,
 }: {
   className: string;
-  iconOnly?: boolean;
+  variant?: "icon" | "text" | "both";
   label?: string;
   onDownload: () => Promise<void>;
   onError: (err: unknown) => void;
@@ -28,7 +28,7 @@ export function DownloadButton({
       className={`${className}${done ? " did" : ""}`}
       type="button"
       aria-label={ariaLabel}
-      data-tip={iconOnly ? ariaLabel : undefined}
+      data-tip={variant === "icon" ? ariaLabel : undefined}
       aria-busy={busy || undefined}
       disabled={busy}
       onClick={(ev) => {
@@ -50,8 +50,8 @@ export function DownloadButton({
         });
       }}
     >
-      <i className={`ph ph-${icon}`} aria-hidden="true" />
-      {iconOnly ? null : t("common.download")}
+      {variant !== "text" && <i className={`ph ph-${icon}`} aria-hidden="true" />}
+      {variant !== "icon" && (variant === "text" ? action : t("common.download"))}
     </button>
   );
 }

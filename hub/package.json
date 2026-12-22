@@ -1,13 +1,13 @@
 {
   "name": "crabteam-hub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "scripts": {
     "sync-client": "node scripts/sync-client.mjs",
     "dev": "pnpm --dir ../webui run build && (pnpm --dir ../webui run watch & pid=$!; trap 'kill $pid 2>/dev/null || true' EXIT INT TERM; tsx watch src/cli.ts start)",
     "cli": "tsx src/cli.ts",
-    "build": "pnpm --dir ../webui run build && pnpm run sync-client && pnpm --dir ../agent run typecheck && tsc --noEmit && rm -rf dist && esbuild src/cli.ts --bundle --platform=node --format=esm --target=node20 --banner:js='import { createRequire } from \"node:module\"; const require = createRequire(import.meta.url);' --outfile=dist/cli.mjs && pnpm --dir ../agent run bundle && cp -r assets dist/assets && cp .env.example dist/.env.example",
+    "build": "pnpm --dir ../webui run build && pnpm --dir ../client run typecheck && pnpm --dir ../agent run typecheck && tsc --noEmit && rm -rf dist && esbuild src/cli.ts --bundle --platform=node --format=esm --target=node20 --banner:js='import { createRequire } from \"node:module\"; const require = createRequire(import.meta.url);' --outfile=dist/cli.mjs && pnpm --dir ../agent run bundle && cp -r assets dist/assets && cp .env.example dist/.env.example",
     "test": "vitest run",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit"

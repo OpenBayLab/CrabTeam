@@ -3,26 +3,26 @@ import { Errors } from "../shared/errors.js";
 import { textUnits } from "../shared/text-units.js";
 import { ManagerFileSchema, MessageSchema, type AnswerPayload, type ChatMessage, type Conversation, type FileRef, type ManagerFile, type PlanConfirmPayload, type QuestionCardPayload } from "../shared/schemas/index.js";
 import type { Store } from "../store/index.js";
-import { avatarCanRead, canSpeak, type Actor } from "../team/index.js";
+import { assertConversationRead, canSpeak, type Actor } from "../project/index.js";
 
 export interface MessageEvent {
   type: "message.new" | "card.answered";
-  team_id: string;
+  project_id: string;
   conversation_id: string;
   message_id: string;
   seq: number;
 }
 
-function teamIdOf(conversationId: string): string | null {
+function projectIdOf(conversationId: string): string | null {
   const index = conversationId.lastIndexOf(".");
   if (index <= 0) return null;
   return conversationId.slice(0, index);
 }
 
 function messagePath(conversationId: string): string | null {
-  const teamId = teamIdOf(conversationId);
-  if (!teamId) return null;
-  return `teams/${teamId}/messages/${conversationId}.jsonl`;
+  const projectId = projectIdOf(conversationId);
+  if (!projectId) return null;
+  return `projects/${projectId}/messages/${conversationId}.jsonl`;
 }
 
 function readers(conv: Conversation): string[] {
@@ -122,33 +122,61 @@ export function createMessage(store: Store, deps: {
   now?: () => number;
   publish: (userIds: string[], event: MessageEvent) => void;
   getConversation: (conversationId: string) => Promise<Conversation | null>;
-  listConversations: (teamId: string) => Promise<Conversation[]>;
-  ensureAdmin: (actor: Actor, teamId: string) => Promise<unknown>;
-  adminOf?: (teamId: string) => Promise<string | null>;
+  listConversations: (projectId: string) => Promise<Conversation[]>;
+  ensureAdmin: (actor: Actor, projectId: string) => Promise<unknown>;
+  adminOf?: (projectId: string) => Promise<string | null>;
   isOnline?: (userId: string) => boolean;
-  avatarOf?: (teamId: string, userId: string) => Promise<{ enabled: boolean; display_name: string } | null>;
+  avatarOf?: (projectId: string, userId: string) => Promise<{ enabled: boolean; display_name: string } | null>;
   claimFiles?: (actor: Actor, conv: Conversation, fileIds: string[], messageId: string, as?: string) => Promise<FileRef[]>;
   unclaimFiles?: (conv: Conversation, fileIds: string[], messageId: string) => Promise<void>;
-  submitFiles?: (teamId: string, userId: string, fileIds: string[]) => Promise<boolean>;
+  submitFiles?: (projectId: string, userId: string, fileIds: string[]) => Promise<boolean>;
   onAppended?: (conv: Conversation, message: ChatMessage) => void;
 }) {
   const now = deps.now ?? (() => Date.now());
   const isOnline = deps.isOnline ?? (() => false);
 
-  async function write(conv: Conversation, draft: ChatMessage | ((existing: ChatMessage[]) => ChatMessage)): Promise<ChatMessage> {
+  type Cards = { questions: Map<string, ChatMessage>; answered: Set<string> };
+  const cards = new Map<string, Cards>();
+
+  function indexCard(index: Cards, row: ChatMessage) {
+    if (row.kind === "question_card") index.questions.set(row.message_id, row);
+    if (row.kind === "answer" && isAnswerPayload(row.payload)) {
+      index.questions.delete(row.payload.card_id);
+      index.answered.add(row.payload.card_id);
+    }
+  }
+
+  async function cardIndex(id: string, rel: string) {
+    const cached = cards.get(id);
+    if (cached) return cached;
+    const index: Cards = { questions: new Map(), answered: new Set() };
+    const length = (await store.openJsonl(rel)).length;
+    for (let i = 0; i < length; i += 512) {
+      for (const row of await store.readJsonl(rel, i, 512)) {
+        const kind = (row as ChatMessage).kind;
+        if (kind === "question_card" || kind === "answer") indexCard(index, MessageSchema.parse(row));
+      }
+    }
+    cards.set(id, index);
+    return index;
+  }
+
+  async function write(conv: Conversation, draft: ChatMessage | ((existing: Cards) => ChatMessage)): Promise<ChatMessage> {
     const rel = messagePath(conv.conversation_id);
     if (!rel) throw Errors.notFound();
     const stored = await store.withLock(`msg:${conv.conversation_id}`, async () => {
-      const message = typeof draft === "function" ? draft(await listRaw(conv.conversation_id, 0)) : draft;
+      const message = typeof draft === "function" ? draft(await cardIndex(conv.conversation_id, rel)) : draft;
       const offsets = await store.openJsonl(rel);
       const next = { ...message, seq: offsets.length + 1 };
       MessageSchema.parse(next);
       await store.appendJsonl(rel, next);
+      const index = cards.get(conv.conversation_id);
+      if (index) indexCard(index, next);
       return next;
     });
     deps.publish(readers(conv), {
       type: "message.new",
-      team_id: conv.team_id,
+      project_id: conv.project_id,
       conversation_id: conv.conversation_id,
       message_id: stored.message_id,
       seq: stored.seq,
@@ -157,29 +185,39 @@ export function createMessage(store: Store, deps: {
     return stored;
   }
 
-  async function readManager(teamId: string): Promise<ManagerFile> {
-    const rel = `teams/${teamId}/manager.json`;
+  async function readManager(projectId: string): Promise<ManagerFile> {
+    const rel = `projects/${projectId}/manager.json`;
     if (!(await store.exists(rel))) return EMPTY_MANAGER;
     return store.readJson(rel, ManagerFileSchema);
   }
 
-  async function avatarState(teamId: string, userId: string) {
+  async function avatarState(projectId: string, userId: string) {
     if (!deps.avatarOf) throw new Error("avatarOf 未装配");
-    return deps.avatarOf(teamId, userId);
+    return deps.avatarOf(projectId, userId);
   }
 
   async function listRaw(conversationId: string, sinceSeq: number): Promise<ChatMessage[]> {
     const rel = messagePath(conversationId);
     if (!rel) return [];
-    return (await store.readJsonl(rel, sinceSeq, 100000)).map((item) => MessageSchema.parse(item));
+    const length = (await store.openJsonl(rel)).length;
+    const rows: ChatMessage[] = [];
+    for (let cursor = sinceSeq; cursor < length; cursor += 512) {
+      const page = await store.readJsonl(rel, cursor, Math.min(512, length - cursor));
+      for (const item of page) rows.push(MessageSchema.parse(item));
+    }
+    return rows;
   }
 
   return {
+    forgetProject(projectId: string) {
+      for (const id of cards.keys()) if (id.startsWith(`${projectId}.`)) cards.delete(id);
+    },
+
     async restore(): Promise<void> {
-      for (const teamId of await store.listDir("teams")) {
-        for (const name of await store.listDir(`teams/${teamId}/messages`)) {
+      for (const projectId of await store.listDir("projects")) {
+        for (const name of await store.listDir(`projects/${projectId}/messages`)) {
           if (!name.endsWith(".jsonl")) continue;
-          await store.openJsonl(`teams/${teamId}/messages/${name}`);
+          await store.openJsonl(`projects/${projectId}/messages/${name}`);
         }
       }
     },
@@ -190,8 +228,8 @@ export function createMessage(store: Store, deps: {
       return (await store.openJsonl(rel)).length;
     },
 
-    async delivery(teamId: string): Promise<ManagerFile> {
-      return readManager(teamId);
+    async delivery(projectId: string): Promise<ManagerFile> {
+      return readManager(projectId);
     },
 
     async appendPlanConfirm(conversationId: string, payload: PlanConfirmPayload): Promise<ChatMessage> {
@@ -227,12 +265,9 @@ export function createMessage(store: Store, deps: {
     },
 
     async openCards(conversationId: string): Promise<number> {
-      const all = await listRaw(conversationId, 0);
-      const answered = new Set<string>();
-      for (const item of all) {
-        if (item.kind === "answer" && isAnswerPayload(item.payload)) answered.add(item.payload.card_id);
-      }
-      return all.filter((item) => item.kind === "question_card" && !answered.has(item.message_id)).length;
+      const rel = messagePath(conversationId);
+      if (!rel) throw Errors.notFound();
+      return store.withLock(`msg:${conversationId}`, async () => (await cardIndex(conversationId, rel)).questions.size);
     },
 
     async answerCard(actor: Actor, conversationId: string, cardId: string, raw: AnswerPayload["answers"]): Promise<ChatMessage> {
@@ -240,11 +275,9 @@ export function createMessage(store: Store, deps: {
       if (!conv) throw Errors.notFound();
       if (!canSpeak(actor, conv)) throw Errors.forbidden();
       const stored = await write(conv, (existing) => {
-        const card = existing.find((item) => item.message_id === cardId);
-        if (!card || card.kind !== "question_card" || !isQuestionPayload(card.payload)) throw Errors.notFound();
-        if (existing.some((item) => item.kind === "answer" && isAnswerPayload(item.payload) && item.payload.card_id === cardId)) {
-          throw Errors.cardAnswered();
-        }
+        if (existing.answered.has(cardId)) throw Errors.cardAnswered();
+        const card = existing.questions.get(cardId);
+        if (!card || !isQuestionPayload(card.payload)) throw Errors.notFound();
         const checked = checkedAnswers(card.payload, raw);
         return {
           message_id: `msg_${randomBytes(6).toString("hex")}`,
@@ -260,7 +293,7 @@ export function createMessage(store: Store, deps: {
       });
       deps.publish(readers(conv), {
         type: "card.answered",
-        team_id: conv.team_id,
+        project_id: conv.project_id,
         conversation_id: conv.conversation_id,
         message_id: stored.message_id,
         seq: stored.seq,
@@ -275,7 +308,7 @@ export function createMessage(store: Store, deps: {
       if (input.kind === "question_card") {
         if (input.as !== "manager" || conv.type !== "manager_dm" || !input.payload) throw Errors.forbidden();
         if (input.file_ids?.length) throw Errors.invalidRequest("问答卡片不能带文件");
-        await deps.ensureAdmin(actor, conv.team_id);
+        await deps.ensureAdmin(actor, conv.project_id);
         if (!conv.participants.some((item) => item.kind === "manager")) throw Errors.forbidden();
         return write(conv, {
           message_id: `msg_${randomBytes(6).toString("hex")}`,
@@ -297,12 +330,12 @@ export function createMessage(store: Store, deps: {
       const ownerId = input.as === "avatar" ? null : avatarOwner(conv);
       let ownerName = "";
       if (input.as === "avatar") {
-        const mine = await avatarState(conv.team_id, actor.user_id);
+        const mine = await avatarState(conv.project_id, actor.user_id);
         if (!mine?.enabled) throw Errors.forbidden();
         if (!conv.participants.some((item) => item.kind === "avatar" && item.member_id === actor.user_id)) throw Errors.forbidden();
-        if (actor.team_id && actor.team_id !== conv.team_id) throw Errors.forbidden();
+
       } else if (ownerId) {
-        const owner = await avatarState(conv.team_id, ownerId);
+        const owner = await avatarState(conv.project_id, ownerId);
         if (!owner?.enabled) throw Errors.forbidden();
         ownerName = owner.display_name;
       }
@@ -321,14 +354,14 @@ export function createMessage(store: Store, deps: {
       let stored: ChatMessage;
       try {
         if (input.as === "manager") {
-          await deps.ensureAdmin(actor, conv.team_id);
+          await deps.ensureAdmin(actor, conv.project_id);
           if (!conv.participants.some((item) => item.kind === "manager")) throw Errors.forbidden();
           stored = await write(conv, { ...base, ...attach, sender: { kind: "manager", member_id: null } });
         } else if (input.as === "avatar") {
           stored = await write(conv, { ...base, ...attach, sender: { kind: "avatar", member_id: actor.user_id } });
         } else {
           if (!conv.participants.some((item) => item.kind === "member" && item.member_id === actor.user_id)) throw Errors.forbidden();
-          if (actor.team_id && actor.team_id !== conv.team_id) throw Errors.forbidden();
+
           stored = await write(conv, { ...base, ...attach, sender: { kind: "member", member_id: actor.user_id } });
         }
       } catch (err) {
@@ -338,10 +371,10 @@ export function createMessage(store: Store, deps: {
       const humanSubmit = (!input.as || input.as === "member") && files.length > 0 && mentions.includes("manager");
       const avatarSubmit = input.as === "avatar" && conv.type === "manager_avatar" && files.length > 0;
       if ((humanSubmit || avatarSubmit) && deps.submitFiles) {
-        await deps.submitFiles(conv.team_id, actor.user_id, files.map((item) => item.file_id));
+        await deps.submitFiles(conv.project_id, actor.user_id, files.map((item) => item.file_id));
       }
       if ((!input.as || input.as === "member") && mentions.includes("manager") && deps.adminOf) {
-        const adminId = await deps.adminOf(conv.team_id);
+        const adminId = await deps.adminOf(conv.project_id);
         if (adminId && !isOnline(adminId)) {
           await write(conv, {
             message_id: `msg_${randomBytes(6).toString("hex")}`,
@@ -370,10 +403,10 @@ export function createMessage(store: Store, deps: {
       return { ...stored, avatar_available: false };
     },
 
-    async pending(teamId: string): Promise<ChatMessage[]> {
-      const file = await readManager(teamId);
+    async pending(projectId: string): Promise<ChatMessage[]> {
+      const file = await readManager(projectId);
       const found: ChatMessage[] = [];
-      for (const conv of await deps.listConversations(teamId)) {
+      for (const conv of await deps.listConversations(projectId)) {
         if (!conv.participants.some((item) => item.kind === "manager")) continue;
         const cursor = file.delivered[conv.conversation_id] ?? 0;
         const page = await listRaw(conv.conversation_id, cursor);
@@ -382,9 +415,9 @@ export function createMessage(store: Store, deps: {
       return found.sort((a, b) => a.created_at - b.created_at || a.seq - b.seq);
     },
 
-    async ack(teamId: string, input: { delivered: Record<string, number>; last_time_wake_at?: number | null }): Promise<ManagerFile> {
-      return store.withLock(`mgr:${teamId}`, async () => {
-        const current = await readManager(teamId);
+    async ack(projectId: string, input: { delivered: Record<string, number>; last_time_wake_at?: number | null }): Promise<ManagerFile> {
+      return store.withLock(`mgr:${projectId}`, async () => {
+        const current = await readManager(projectId);
         const delivered = { ...current.delivered };
         for (const [conversationId, seq] of Object.entries(input.delivered)) {
           if (seq > (delivered[conversationId] ?? 0)) delivered[conversationId] = seq;
@@ -393,7 +426,7 @@ export function createMessage(store: Store, deps: {
           delivered,
           last_time_wake_at: input.last_time_wake_at === undefined ? current.last_time_wake_at : input.last_time_wake_at,
         };
-        await store.writeJson(`teams/${teamId}/manager.json`, ManagerFileSchema.parse(next));
+        await store.writeJson(`projects/${projectId}/manager.json`, ManagerFileSchema.parse(next));
         return next;
       });
     },
@@ -401,18 +434,7 @@ export function createMessage(store: Store, deps: {
     async list(actor: Actor, conversationId: string, sinceSeq: number, limit: number, as?: string): Promise<ChatMessage[]> {
       const conv = await deps.getConversation(conversationId);
       if (!conv) throw Errors.notFound();
-      if (as === "manager") {
-        await deps.ensureAdmin(actor, conv.team_id);
-        if (!conv.participants.some((item) => item.kind === "manager")) throw Errors.forbidden();
-      } else if (as === "avatar") {
-        const mine = await avatarState(conv.team_id, actor.user_id);
-        if (!mine?.enabled) throw Errors.forbidden();
-        if (!avatarCanRead(conv, actor.user_id)) throw Errors.forbidden();
-      } else {
-        const readable = conv.participants.some((item) => item.kind === "member" && item.member_id === actor.user_id)
-          || conv.readonly_viewers.includes(actor.user_id);
-        if (!readable || (actor.team_id && actor.team_id !== conv.team_id)) throw Errors.forbidden();
-      }
+      await assertConversationRead(actor, conv, as, deps.ensureAdmin, avatarState);
       const rel = messagePath(conversationId);
       if (!rel) throw Errors.notFound();
       return (await store.readJsonl(rel, sinceSeq, limit)).map((item) => MessageSchema.parse(item));

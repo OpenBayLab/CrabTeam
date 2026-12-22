@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import path from "node:path";
 import { rm } from "node:fs/promises";
-import { connectKeepalive, createLink, listenJsonLine } from "./link/index.js";
+import { createLink } from "./link/index.js";
+import { connectKeepalive, listenJsonLine } from "../../shared/jsonline.js";
 import { createLlm, loadAgentConfig } from "./llm/index.js";
 import { createLoop } from "./loop/index.js";
 import { createRegistry, type AgentRow } from "./registry/index.js";
@@ -53,13 +54,14 @@ async function main(): Promise<void> {
   const link = createLink(hubSock);
   const registry = createRegistry(dataRoot);
   const wakes = createWakes(dataRoot);
-  const lastStatus = new Map<string, { status: string; error?: string }>();
+  const lastStatus = new Map<string, { status: string; error?: string; progress?: { started_ms: number; step: number; action: string } }>();
   let booted = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let arming = false;
   let pendingArm = false;
 
-  async function sendStatus(agent: AgentRow, status: string, error: string | undefined, all: Wake[]): Promise<void> {
+  async function sendStatus(agent: AgentRow, all: Wake[]): Promise<void> {
+    const snap = lastStatus.get(agent.agent_id);
     let next: number | null = null;
     for (const item of all) {
       if (item.agent_id !== agent.agent_id) continue;
@@ -67,19 +69,19 @@ async function main(): Promise<void> {
     }
     await link.callHub({
       cmd: "agent.status",
-      team_id: agent.team_id,
+      project_id: agent.project_id,
       owner_id: agent.owner_id,
       agent_type: agent.type,
-      status,
-      error,
+      status: snap?.status ?? "idle",
+      error: snap?.error,
+      progress: snap?.progress,
       next_wake_at: next,
     }).catch(() => undefined);
   }
 
   async function refreshNext(all: Wake[]): Promise<void> {
     for (const agent of await registry.list()) {
-      const snap = lastStatus.get(agent.agent_id) ?? { status: "idle" };
-      await sendStatus(agent, snap.status, snap.error, all);
+      await sendStatus(agent, all);
     }
   }
 
@@ -90,6 +92,12 @@ async function main(): Promise<void> {
     config,
     wakes,
     onSchedule: () => { void arm(); },
+    onProgress(agent, step, action) {
+      const snap = lastStatus.get(agent.agent_id);
+      if (!snap?.progress) return;
+      snap.progress = { ...snap.progress, step, action };
+      void wakes.list().then(all => sendStatus(agent, all));
+    },
   });
   const scheduler = createScheduler({
     concurrency: config.llm_concurrency,
@@ -100,8 +108,9 @@ async function main(): Promise<void> {
       void recomputeBriefsForAgent(agent).then(() => arm()).catch(() => { void arm(); });
     },
     onStatus(agent, status, error) {
-      lastStatus.set(agent.agent_id, { status, error });
-      void wakes.list().then((all) => sendStatus(agent, status, error, all));
+      const progress = status === "running" ? { started_ms: Date.now(), step: 0, action: "start" } : undefined;
+      lastStatus.set(agent.agent_id, { status, error, progress });
+      void wakes.list().then(all => sendStatus(agent, all));
     },
   });
   setInterval(() => {
@@ -138,7 +147,7 @@ async function main(): Promise<void> {
   async function recomputeBriefsForAgent(agent: AgentRow): Promise<void> {
     if (!agent.enabled) return;
     if (agent.type === "manager") {
-      const pending = await link.callHub({ cmd: "manager.pending", team_id: agent.team_id });
+      const pending = await link.callHub({ cmd: "manager.pending", project_id: agent.project_id });
       const sig = briefSigOf(pending.todo_briefs);
       if (!sig) return;
       const wake = await wakes.add({
@@ -154,7 +163,7 @@ async function main(): Promise<void> {
     }
     const pending = await link.callHub({
       cmd: "avatar.pending",
-      team_id: agent.team_id,
+      project_id: agent.project_id,
       owner_id: agent.owner_id,
     });
     const sig = briefSigOf(pending.todo_briefs);
@@ -171,9 +180,9 @@ async function main(): Promise<void> {
     scheduler.enqueue(agent, [wake]);
   }
 
-  async function recomputeBriefs(teamId: string, onlyOwnerId?: string): Promise<void> {
+  async function recomputeBriefs(projectId: string, onlyOwnerId?: string): Promise<void> {
     for (const agent of await registry.list()) {
-      if (agent.team_id !== teamId || !agent.enabled) continue;
+      if (agent.project_id !== projectId || !agent.enabled) continue;
       if (onlyOwnerId && agent.owner_id !== onlyOwnerId) continue;
       try {
         await recomputeBriefsForAgent(agent);
@@ -183,11 +192,11 @@ async function main(): Promise<void> {
     }
   }
 
-  async function recompute(teamId: string): Promise<void> {
-    const manager = (await registry.list()).find((item) => item.team_id === teamId && item.type === "manager");
+  async function recompute(projectId: string): Promise<void> {
+    const manager = (await registry.list()).find((item) => item.project_id === projectId && item.type === "manager");
     if (manager) {
-      const project = await link.callHub({ cmd: "project.get", team_id: teamId });
-      const pending = await link.callHub({ cmd: "manager.pending", team_id: teamId });
+      const project = await link.callHub({ cmd: "project.get", project_id: projectId });
+      const pending = await link.callHub({ cmd: "manager.pending", project_id: projectId });
       const rawCursor = pending.last_time_wake_at;
       const cursor = typeof rawCursor === "number" ? rawCursor : null;
       const current = await wakes.replaceTime({
@@ -200,7 +209,7 @@ async function main(): Promise<void> {
       const due = current.filter((item) => item.due_at <= nowMs);
       if (due.length) scheduler.enqueue(manager, due);
     }
-    await recomputeBriefs(teamId);
+    await recomputeBriefs(projectId);
   }
 
   async function arm(): Promise<void> {
@@ -235,20 +244,21 @@ async function main(): Promise<void> {
     }
   }
 
-  async function findAgent(teamId: string, ownerId: string, type: AgentRow["type"]): Promise<AgentRow | null> {
+  async function findAgent(projectId: string, ownerId: string, type: AgentRow["type"]): Promise<AgentRow | null> {
     const agents = await registry.list();
     return type === "manager"
-      ? agents.find((item) => item.team_id === teamId && item.type === "manager") ?? null
-      : agents.find((item) => item.team_id === teamId && item.owner_id === ownerId && item.type === "avatar") ?? null;
+      ? agents.find((item) => item.project_id === projectId && item.type === "manager") ?? null
+      : agents.find((item) => item.project_id === projectId && item.owner_id === ownerId && item.type === "avatar") ?? null;
   }
 
   await rm(agentSock, { force: true }).catch(() => undefined);
+  await rm(agentSock, { force: true });
   await listenJsonLine(agentSock, async (command) => {
     if (command.cmd === "ensure_agent") {
-      const teamId = String(command.team_id ?? "");
+      const projectId = String(command.project_id ?? "");
       const ownerId = String(command.owner_id ?? "");
       const type = asType(command.type);
-      const agent = await registry.ensureAgent(teamId, ownerId, type);
+      const agent = await registry.ensureAgent(projectId, ownerId, type);
       if (command.source === "setup") {
         const conversationId = typeof command.conversation_id === "string" ? command.conversation_id : "";
         const wake = await wakes.add({
@@ -265,11 +275,11 @@ async function main(): Promise<void> {
       return { ok: true, agent_id: agent.agent_id };
     }
     if (command.cmd === "remove_agent") {
-      const teamId = String(command.team_id ?? "");
+      const projectId = String(command.project_id ?? "");
       const ownerId = typeof command.owner_id === "string" ? command.owner_id : "";
       const gone = ownerId
-        ? [await registry.remove(teamId, ownerId)].flatMap((item) => item ? [item] : [])
-        : await registry.removeByTeam(teamId);
+        ? [await registry.remove(projectId, ownerId)].flatMap((item) => item ? [item] : [])
+        : await registry.removeByProject(projectId);
       for (const agent of gone) {
         scheduler.dropQueued(agent.agent_id);
         await wakes.removeByAgent(agent.agent_id);
@@ -280,9 +290,9 @@ async function main(): Promise<void> {
     }
     if (command.cmd === "wake_message") {
       const type = asType(command.agent_type);
-      const teamId = String(command.team_id ?? "");
+      const projectId = String(command.project_id ?? "");
       const ownerId = String(command.owner_id ?? "");
-      const agent = await findAgent(teamId, ownerId, type);
+      const agent = await findAgent(projectId, ownerId, type);
       if (!agent) return { ok: true };
       const item = command.item && typeof command.item === "object" && !Array.isArray(command.item)
         ? command.item as Record<string, unknown>
@@ -301,9 +311,9 @@ async function main(): Promise<void> {
     }
     if (command.cmd === "wake_test") {
       const type = asType(command.agent_type);
-      const teamId = String(command.team_id ?? "");
+      const projectId = String(command.project_id ?? "");
       const ownerId = String(command.owner_id ?? "");
-      const agent = await findAgent(teamId, ownerId, type);
+      const agent = await findAgent(projectId, ownerId, type);
       if (!agent) return { ok: false, error: "没有这个 agent" };
       const conversationId = typeof command.conversation_id === "string" ? command.conversation_id : "";
       const wake = await wakes.add({
@@ -321,7 +331,7 @@ async function main(): Promise<void> {
     }
     if (command.cmd === "project_changed") {
       try {
-        await recompute(String(command.team_id ?? ""));
+        await recompute(String(command.project_id ?? ""));
         await arm();
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err));
@@ -345,10 +355,10 @@ async function main(): Promise<void> {
     if (command.cmd === "set_enabled") {
       const type = asType(command.type);
       const enabled = command.enabled !== false;
-      const teamId = String(command.team_id ?? "");
+      const projectId = String(command.project_id ?? "");
       const ownerId = String(command.owner_id ?? "");
       const agent = await registry.setEnabled(
-        teamId,
+        projectId,
         ownerId,
         type,
         enabled,
@@ -378,7 +388,7 @@ async function main(): Promise<void> {
       continue;
     }
     try {
-      const pending = await link.callHub({ cmd: "manager.pending", team_id: agent.team_id });
+      const pending = await link.callHub({ cmd: "manager.pending", project_id: agent.project_id });
       const items = Array.isArray(pending.items) ? pending.items : [];
       if (items.length) {
         const wake = await wakes.add({
@@ -395,7 +405,7 @@ async function main(): Promise<void> {
       /* 对账失败下一轮启动再试 */
     }
     try {
-      await recompute(agent.team_id);
+      await recompute(agent.project_id);
     } catch {
       /* 项目读取失败下一轮启动再试 */
     }

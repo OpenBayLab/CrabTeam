@@ -41,8 +41,11 @@ describe("manager wake", () => {
     const port = started.port;
     const bound = await json(port, "/v1/bind", { method: "POST", body: { code: (await started.auth.createAdmin("管理员")).code } });
     const adminToken = String(bound.payload.access_token);
-    const created = await json(port, "/v1/teams", { method: "POST", token: adminToken, body: { name: "发布", utc_offset: 8 } });
-    const teamId = String(created.payload.team_id);
+    const createdTeam = await json(port, "/v1/teams", { method: "POST", token: adminToken, body: { name: "研发组" } });
+    expect(createdTeam.status).toBe(200);
+    const teamId = String(createdTeam.payload.team_id);
+    const created = await json(port, `/v1/teams/${teamId}/projects`, { method: "POST", token: adminToken, body: { name: "发布", utc_offset: 8 } });
+    const projectId = String(created.payload.project_id);
     const conversations = created.payload.conversations as { conversation_id: string; type: string }[];
     const groupId = conversations.find((item) => item.type === "group")?.conversation_id ?? "";
     const invited = await json(port, `/v1/teams/${teamId}/invites`, {
@@ -50,6 +53,9 @@ describe("manager wake", () => {
       token: adminToken,
       body: { display_name: "B" },
     });
+    expect((await json(port, `/v1/projects/${projectId}/members`, {
+      method: "POST", token: adminToken, body: { invite_ids: [invited.payload.invite_id] },
+    })).status).toBe(200);
     const joined = await json(port, "/v1/join", { method: "POST", body: { code: codeOf(String(invited.payload.url)) } });
     const memberToken = String(joined.payload.access_token);
 
@@ -59,9 +65,9 @@ describe("manager wake", () => {
       body: { text: "@manager 在吗", mentions: ["manager"] },
     });
     expect(sent.status).toBe(200);
-    const pending = await json(port, `/v1/teams/${teamId}/manager/pending`, { token: adminToken });
+    const pending = await json(port, `/v1/projects/${projectId}/manager/pending`, { token: adminToken });
     const texts = (pending.payload.messages as { text: string; seq: number; conversation_id: string }[]);
-    expect(texts.map((item) => item.text)).toEqual(["B 已加入 team", "@manager 在吗"]);
+    expect(texts.map((item) => item.text)).toEqual(["B 已加入项目", "@manager 在吗"]);
 
     const denied = await json(port, `/v1/conversations/${groupId}/messages`, {
       method: "POST",
@@ -71,16 +77,16 @@ describe("manager wake", () => {
     expect(denied.status).toBe(403);
 
     const seq = Math.max(...texts.map((item) => item.seq));
-    const acked = await json(port, `/v1/teams/${teamId}/manager/ack`, {
+    const acked = await json(port, `/v1/projects/${projectId}/manager/ack`, {
       method: "POST",
       token: adminToken,
       body: { delivered: { [groupId]: seq }, last_time_wake_at: null },
     });
     expect(acked.status).toBe(200);
-    const again = await json(port, `/v1/teams/${teamId}/manager/pending`, { token: adminToken });
+    const again = await json(port, `/v1/projects/${projectId}/manager/pending`, { token: adminToken });
     expect(again.payload.messages).toEqual([]);
 
-    const project = await json(port, `/v1/teams/${teamId}/project`, { token: memberToken });
+    const project = await json(port, `/v1/projects/${projectId}/overview`, { token: memberToken });
     expect(project.status).toBe(200);
     expect(project.payload.plan).toBeNull();
     expect(project.payload.progress).toBeNull();

@@ -1,19 +1,17 @@
 import { convTitle, memberName, peerOnline, rowKey } from "../derive";
 import { useI18n } from "../i18n";
-import type { Conversation, HubInfo, Team } from "../types";
+import type { Conversation, Project } from "../types";
 
 export function Header({
-  team,
+  project,
   conv,
-  hubs,
   railOn,
   onBack,
   onToggle,
   onMembers,
 }: {
-  team: Team | null;
+  project: Project | null;
   conv: Conversation | null;
-  hubs: HubInfo[];
   railOn: boolean;
   onBack: () => void;
   onToggle: () => void;
@@ -21,16 +19,16 @@ export function Header({
 }) {
   const { t } = useI18n();
   let title = "CrabTeam";
-  if (team && conv) {
-    const key = rowKey(team, conv, hubs);
-    title = key.startsWith("p:") ? memberName(team, key.slice(2), t) : convTitle(team, conv, t);
-  } else if (team) title = team.name || team.team_id;
+  if (project && conv) {
+    const key = rowKey(project, conv);
+    title = key.startsWith("p:") ? memberName(project, key.slice(2), t) : convTitle(project, conv, t);
+  } else if (project) title = project.name || project.project_id;
   const extra = [conv?.readonly ? t("common.readonly") : "", conv?.closed ? t("common.closed") : ""].filter(Boolean);
-  const members = team?.members || [];
+  const members = project?.members || [];
   const onlineMembers = members.filter((member) => member.online);
   const offlineMembers = members.filter((member) => !member.online);
-  const show = !!(team && conv);
-  const online = !!(team && conv && peerOnline(team, conv));
+  const show = !!(project && conv);
+  const online = !!(project && conv && peerOnline(project, conv));
   return (
     <header>
       <button
@@ -44,7 +42,11 @@ export function Header({
         <i className="ph ph-arrow-left" aria-hidden="true" />
       </button>
       <div className="head">
-        <h1 id="title">{title}</h1>
+        <h1 id="title" title={`${project?.name || ""} · ${title}`}>
+          <span id="chatProject">{project?.name}</span>
+          <span className="title-separator" aria-hidden="true">·</span>
+          <span id="chatName">{title}</span>
+        </h1>
         <small id="sub" hidden={!show}>
           {conv?.type === "group" ? (
             onlineMembers.length || offlineMembers.length ? (

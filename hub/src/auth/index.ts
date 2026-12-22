@@ -1,5 +1,6 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { Errors, type RevokeReason } from "../shared/errors.js";
+import { allocateId } from "../shared/ids.js";
 import {
   CodesFileSchema,
   parseName,
@@ -63,6 +64,12 @@ export function createAuth(store: Store, opts?: {
   const now = opts?.now ?? (() => Date.now());
   let usersCache: UsersFile | null = null;
   let tokensCache: TokensFile | null = null;
+  let tokenIndex = new Map<string, TokensFile["tokens"][number]>();
+
+  function indexTokens(tokens: TokensFile) {
+    tokensCache = tokens;
+    tokenIndex = new Map(tokens.tokens.map(token => [token.sha256, token]));
+  }
   let codesCache: CodesFile | null = null;
 
   async function loadUsers(): Promise<UsersFile> {
@@ -71,8 +78,8 @@ export function createAuth(store: Store, opts?: {
   }
 
   async function loadTokens(): Promise<TokensFile> {
-    if (!tokensCache) tokensCache = await store.readJson("tokens.json", TokensFileSchema);
-    return tokensCache;
+    if (!tokensCache) indexTokens(await store.readJson("tokens.json", TokensFileSchema));
+    return tokensCache!;
   }
 
   async function loadCodes(): Promise<CodesFile> {
@@ -89,13 +96,18 @@ export function createAuth(store: Store, opts?: {
   async function saveTokens(next: TokensFile): Promise<void> {
     TokensFileSchema.parse(next);
     await store.writeJson("tokens.json", next);
-    tokensCache = next;
+    indexTokens(next);
   }
 
   async function saveCodes(next: CodesFile): Promise<void> {
     CodesFileSchema.parse(next);
     await store.writeJson("codes.json", next);
     codesCache = next;
+  }
+
+  async function inviteCode(id: string): Promise<string> {
+    const key = await store.readText("invite.key");
+    return "ct_" + createHmac("sha256", key).update(id).digest("base64url");
   }
 
   async function issuePair(user: User, teamId: string | null, tokens: TokensFile): Promise<{
@@ -132,6 +144,14 @@ export function createAuth(store: Store, opts?: {
   }
 
   return {
+    async user(id: string) {
+      return (await loadUsers()).users.find(u => u.user_id === id);
+    },
+
+    async userIds() {
+      return (await loadUsers()).users.map(u => u.user_id);
+    },
+
     async listAdmins(): Promise<{ user_id: string; display_name: string }[]> {
       return store.withLock("auth", async () => {
         const users = await loadUsers();
@@ -158,7 +178,7 @@ export function createAuth(store: Store, opts?: {
           throw Errors.invalidRequest("已有同名管理员");
         }
         const created: User = {
-          user_id: newId("usr_"),
+          user_id: await allocateId(store, "u"),
           display_name: parsed,
           is_admin: true,
           team_id: null,
@@ -171,7 +191,7 @@ export function createAuth(store: Store, opts?: {
             invite_id: null,
             sha256: sha256(code),
             kind: "admin",
-            team_id: null,
+            team_id: created.team_id,
             user_id: created.user_id,
             display_name: parsed,
             created_at: created.created_at,
@@ -225,7 +245,7 @@ export function createAuth(store: Store, opts?: {
             invite_id: null,
             sha256: sha256(code),
             kind: "admin" as const,
-            team_id: null,
+            team_id: admin.team_id,
             user_id: admin.user_id,
             display_name: admin.display_name,
             created_at: stamp,
@@ -247,20 +267,23 @@ export function createAuth(store: Store, opts?: {
         return found;
       });
       if (!opts?.purgeTeams) throw new Error("team 未装配");
-      await opts.purgeTeams(admin.user_id);
-      await store.withLock("auth", async () => {
-        const tokens = await loadTokens();
-        await saveTokens({
-          tokens: tokens.tokens.map((item) => {
-            if (item.user_id !== admin.user_id || item.revoked_reason) return item;
-            return { ...item, revoked_reason: "admin_deleted" as const };
-          }),
-        });
-        const users = await loadUsers();
-        await saveUsers({ users: users.users.filter((user) => user.user_id !== admin.user_id) });
-        const codes = await loadCodes();
-        await saveCodes({
-          codes: codes.codes.filter((item) => !(item.kind === "admin" && item.user_id === admin.user_id)),
+      const purge = opts.purgeTeams;
+      await store.withLock(`teams:${admin.user_id}`, async () => {
+        await purge(admin.user_id);
+        await store.withLock("auth", async () => {
+          const tokens = await loadTokens();
+          await saveTokens({
+            tokens: tokens.tokens.map((item) => {
+              if (item.user_id !== admin.user_id || item.revoked_reason) return item;
+              return { ...item, revoked_reason: "admin_deleted" as const };
+            }),
+          });
+          const users = await loadUsers();
+          await saveUsers({ users: users.users.filter((user) => user.user_id !== admin.user_id) });
+          const codes = await loadCodes();
+          await saveCodes({
+            codes: codes.codes.filter((item) => !(item.kind === "admin" && item.user_id === admin.user_id)),
+          });
         });
       });
       opts.publish?.([admin.user_id], { type: "token.revoked", team_id: "", reason: "admin_deleted" });
@@ -296,7 +319,7 @@ export function createAuth(store: Store, opts?: {
         const user = users.users.find((item) => item.user_id === record.user_id && item.is_admin);
         if (!user) throw Errors.codeUsed("管理员邀请 URL 已使用");
         const tokens = await loadTokens();
-        const issued = await issuePair(user, null, tokens);
+        const issued = await issuePair(user, user.team_id, tokens);
         await saveTokens(issued.next);
         await saveCodes({
           codes: codes.codes.map((item, i) => i === index ? { ...item, used_at: now() } : item),
@@ -306,8 +329,8 @@ export function createAuth(store: Store, opts?: {
     },
 
     async issueInviteCode(teamId: string, displayName: string): Promise<PendingInvite & { code: string }> {
-      const code = secret();
       const inviteId = newId("inv_");
+      const code = await inviteCode(inviteId);
       const name = parseName(displayName);
       const stamp = await store.withLock("auth", async () => {
         const current = await loadCodes();
@@ -344,6 +367,11 @@ export function createAuth(store: Store, opts?: {
             : []
         ));
       });
+    },
+
+    async inviteCode(teamId: string, id: string): Promise<string> {
+      if (!(await this.listInvites(teamId)).some(item => item.invite_id === id)) throw Errors.notFound();
+      return inviteCode(id);
     },
 
     async hasPendingInvite(teamId: string, displayName: string): Promise<boolean> {
@@ -425,17 +453,17 @@ export function createAuth(store: Store, opts?: {
       };
     },
 
-    async redeemInviteCode(code: string): Promise<IssuedTokens & { team_id: string }> {
+    async redeemInviteCode(code: string): Promise<IssuedTokens & { team_id: string; invite_id: string }> {
       return store.withLock("auth", async () => {
         const codes = await loadCodes();
         const hash = sha256(code);
         const index = codes.codes.findIndex((item) => item.sha256 === hash && item.kind === "invite");
         const record = index >= 0 ? codes.codes[index] : undefined;
-        if (!record || record.used_at || !record.team_id || !record.display_name) {
+        if (!record || record.used_at || !record.team_id || !record.display_name || !record.invite_id) {
           throw Errors.codeUsed("邀请码已使用");
         }
         const user: User = {
-          user_id: newId("usr_"),
+          user_id: await allocateId(store, "u"),
           display_name: record.display_name,
           is_admin: false,
           team_id: record.team_id,
@@ -450,7 +478,7 @@ export function createAuth(store: Store, opts?: {
         await saveCodes({
           codes: codes.codes.map((item, i) => i === index ? { ...item, used_at: now() } : item),
         });
-        return { access_token: access, refresh_token: refresh, user: publicUser(user), team_id: record.team_id };
+        return { access_token: access, refresh_token: refresh, user: publicUser(user), team_id: record.team_id, invite_id: record.invite_id };
       });
     },
 
@@ -493,8 +521,8 @@ export function createAuth(store: Store, opts?: {
 
     async resolveIdentity(token: string): Promise<Identity> {
       return store.withLock("auth", async () => {
-        const tokens = await loadTokens();
-        const record = tokens.tokens.find((item) => item.sha256 === sha256(token));
+        await loadTokens();
+        const record = tokenIndex.get(sha256(token));
         if (!record || record.kind !== "access") throw Errors.unauthorized();
         if (record.revoked_reason) throw Errors.tokenRevoked(record.revoked_reason);
         if (!record.expires_at || record.expires_at <= now()) throw Errors.tokenExpired();
@@ -513,7 +541,7 @@ export function createAuth(store: Store, opts?: {
     async refresh(refreshToken: string): Promise<IssuedTokens> {
       return store.withLock("auth", async () => {
         const tokens = await loadTokens();
-        const record = tokens.tokens.find((item) => item.sha256 === sha256(refreshToken));
+        const record = tokenIndex.get(sha256(refreshToken));
         if (!record || record.kind !== "refresh") throw Errors.unauthorized();
         if (record.revoked_reason) throw Errors.tokenRevoked(record.revoked_reason);
         const users = await loadUsers();
@@ -540,6 +568,10 @@ export function createAuth(store: Store, opts?: {
           return { ...item, revoked_reason: "member_removed" as const };
         });
         if (changed) await saveTokens({ tokens: next });
+        const codes = await loadCodes();
+        await saveCodes({ codes: codes.codes.filter(item => item.user_id !== userId || item.team_id !== teamId) });
+        const users = await loadUsers();
+        await saveUsers({ users: users.users.filter(item => item.user_id !== userId || item.team_id !== teamId) });
       });
       opts?.publish?.([userId], { type: "token.revoked", team_id: teamId, reason: "member_removed" });
     },

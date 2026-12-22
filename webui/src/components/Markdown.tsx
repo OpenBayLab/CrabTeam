@@ -1,6 +1,7 @@
+import { Choice } from "./Choice";
 import type { ReactNode } from "react";
 import { matchMentionAt, mentionKeys } from "../derive";
-import type { Team } from "../types";
+import type { Project } from "../types";
 
 const ESCAPABLE = /^[\\`*_{}[\]()#+\-.!|~>]$/;
 const WORD_CH = /[\p{L}\p{N}]/u;
@@ -665,7 +666,7 @@ function parseBlocks(raw: string, keys: string[]): ReactNode[] {
         if (taskDone !== null) {
           return (
             <li className="md-task" key={itemIdx}>
-              <span className={`md-chk${taskDone ? " on" : ""}`} aria-hidden="true" />
+              <Choice disabled checked={taskDone} />
               <div className="md-task-b">{body}</div>
             </li>
           );
@@ -709,7 +710,7 @@ function parseBlocks(raw: string, keys: string[]): ReactNode[] {
   return blocks;
 }
 
-export function Markdown({ text, team }: { text: string; team: Team }) {
+export function Markdown({ text, project }: { text: string; project: Project }) {
   if (!text) return null;
-  return <>{parseBlocks(text, mentionKeys(team))}</>;
+  return <>{parseBlocks(text, mentionKeys(project))}</>;
 }

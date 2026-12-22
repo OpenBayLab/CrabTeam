@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { appendFile, mkdir, readdir, readFile, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
+import { PROJECT_ID } from "../shared/ids.js";
+import { open, appendFile, copyFile, mkdir, readdir, readFile, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse, stringify } from "yaml";
@@ -12,7 +13,8 @@ export interface StoreIo {
   readBuffer(path: string): Promise<Buffer>;
   writeFile(path: string, data: string, encoding: "utf8"): Promise<void>;
   appendFile(path: string, data: string): Promise<void>;
-  appendBinary(path: string, data: Buffer): Promise<void>;
+  writeBinary(path: string, data: AsyncIterable<Buffer>): Promise<void>;
+  copyFile(from: string, to: string): Promise<void>;
   truncate(path: string, len: number): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   rm(path: string, opts: { force: boolean; recursive?: boolean }): Promise<void>;
@@ -26,7 +28,8 @@ const defaultIo: StoreIo = {
   readBuffer: (target) => readFile(target),
   writeFile: (target, data, encoding) => writeFile(target, data, encoding).then(() => undefined),
   appendFile: (target, data) => appendFile(target, data).then(() => undefined),
-  appendBinary: (target, data) => appendFile(target, data).then(() => undefined),
+  writeBinary: (target, data) => writeFile(target, data),
+  copyFile,
   truncate: (target, len) => truncate(target, len).then(() => undefined),
   rename: (from, to) => rename(from, to),
   rm: (target, opts) => rm(target, opts).then(() => undefined),
@@ -79,18 +82,22 @@ const CLIENT_FILE = /^crabteam-client-(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-
 export function createStore(dataRoot: string, io: StoreIo = defaultIo) {
   const root = path.resolve(dataRoot);
   const tails = new Map<string, Promise<void>>();
-  const jsonlIndex = new Map<string, number[]>();
+  const jsonlIndex = new Map<string, { offsets: number[]; size: number }>();
   let hubConfig: HubConfig | null = null;
 
   function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const prev = tails.get(key);
+    const previous = tails.get(key);
     let run: Promise<T>;
     try {
-      run = prev ? prev.then(fn, fn) : fn();
-    } catch (err) {
-      run = Promise.reject(err);
+      run = previous ? previous.then(fn) : fn();
+    } catch (error) {
+      return Promise.reject(error);
     }
-    tails.set(key, run.then(() => undefined, () => undefined));
+    const tail = run.then(() => undefined, () => undefined);
+    tails.set(key, tail);
+    void tail.then(() => {
+      if (tails.get(key) === tail) tails.delete(key);
+    });
     return run;
   }
 
@@ -113,9 +120,10 @@ export function createStore(dataRoot: string, io: StoreIo = defaultIo) {
 
   async function exists(rel: string): Promise<boolean> {
     try {
-      await readText(rel);
+      await io.stat(absPath(root, rel));
       return true;
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT" && (err as NodeJS.ErrnoException).code !== "ENOTDIR") throw err;
       return false;
     }
   }
@@ -139,19 +147,25 @@ export function createStore(dataRoot: string, io: StoreIo = defaultIo) {
     hubConfig = next;
   }
 
-  async function removeTeam(teamId: string): Promise<void> {
-    if (!/^tm_[0-9a-f]{12}$/.test(teamId)) throw new Error("非法路径");
-    const prefix = `teams/${teamId}`;
+  async function removeProject(projectId: string): Promise<void> {
+    if (!PROJECT_ID.test(projectId)) throw new Error("非法路径");
+    const prefix = `projects/${projectId}`;
     for (const key of [...jsonlIndex.keys()]) {
       if (key === prefix || key.startsWith(`${prefix}/`)) jsonlIndex.delete(key);
     }
     await remove(prefix, true);
   }
 
-  async function appendBinary(rel: string, data: Buffer): Promise<void> {
+  async function writeBinary(rel: string, data: AsyncIterable<Buffer>): Promise<void> {
     const full = absPath(root, rel);
     await io.mkdir(path.dirname(full), { recursive: true });
-    await io.appendBinary(full, data);
+    await io.writeBinary(full, data);
+  }
+
+  async function copyBinary(from: string, to: string): Promise<void> {
+    const target = absPath(root, to);
+    await io.mkdir(path.dirname(target), { recursive: true });
+    await io.copyFile(absPath(root, from), target);
   }
 
   async function readBinary(rel: string): Promise<Buffer> {
@@ -175,7 +189,8 @@ export function createStore(dataRoot: string, io: StoreIo = defaultIo) {
   async function statRel(rel: string): Promise<{ isFile: boolean; isDirectory: boolean; size: number } | null> {
     try {
       return await io.stat(absPath(root, rel));
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT" && (err as NodeJS.ErrnoException).code !== "ENOTDIR") throw err;
       return null;
     }
   }
@@ -191,54 +206,87 @@ export function createStore(dataRoot: string, io: StoreIo = defaultIo) {
   async function listDir(rel: string): Promise<string[]> {
     try {
       return await io.readdir(absPath(root, rel));
-    } catch {
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT" && (err as NodeJS.ErrnoException).code !== "ENOTDIR") throw err;
       return [];
     }
   }
 
-  async function openJsonl(rel: string): Promise<number[]> {
-    const cached = jsonlIndex.get(rel);
-    if (cached) return cached;
-    const full = absPath(root, rel);
-    let buf: Buffer;
+  async function streamBinary(rel: string) {
+    const file = await open(absPath(root, rel), "r");
     try {
-      buf = await io.readBuffer(full);
-    } catch {
-      const empty: number[] = [];
-      jsonlIndex.set(rel, empty);
-      return empty;
+      const { size } = await file.stat();
+      return { size, stream: file.createReadStream() };
+    } catch (err) {
+      await file.close();
+      throw err;
     }
-    const parsed = jsonlBounds(buf);
-    if (parsed.keep < buf.length) await io.truncate(full, parsed.keep);
-    else if (parsed.fixNewline) await io.appendFile(full, "\n");
-    jsonlIndex.set(rel, parsed.offsets);
-    return parsed.offsets;
   }
 
-  async function appendJsonl(rel: string, value: unknown): Promise<number> {
-    const offsets = await openJsonl(rel);
+  async function indexLog(rel: string) {
+    const cached = jsonlIndex.get(rel);
+    if (cached) return cached;
+    return withLock(`open:${rel}`, async () => {
+      const previous = jsonlIndex.get(rel);
+      if (previous) return previous;
+      const full = absPath(root, rel);
+      let buf: Buffer;
+      try {
+        buf = await io.readBuffer(full);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        buf = Buffer.alloc(0);
+      }
+      const parsed = jsonlBounds(buf);
+      if (parsed.keep < buf.length) await io.truncate(full, parsed.keep);
+      else if (parsed.fixNewline) await io.appendFile(full, "\n");
+      const index = { offsets: parsed.offsets, size: parsed.keep + Number(parsed.fixNewline) };
+      jsonlIndex.set(rel, index);
+      return index;
+    });
+  }
+
+  async function openJsonl(rel: string) {
+    return (await indexLog(rel)).offsets;
+  }
+
+  async function appendJsonl(rel: string, value: unknown) {
+    const index = await indexLog(rel);
     const full = absPath(root, rel);
-    await io.mkdir(path.dirname(full), { recursive: true });
-    let size = 0;
+    if (!index.size) await io.mkdir(path.dirname(full), { recursive: true });
+    const line = `${JSON.stringify(value)}\n`;
     try {
-      size = (await io.readBuffer(full)).length;
-    } catch {
-      size = 0;
+      await io.appendFile(full, line);
+    } catch (err) {
+      jsonlIndex.delete(rel);
+      throw err;
     }
-    await io.appendFile(full, `${JSON.stringify(value)}\n`);
-    offsets.push(size);
-    return offsets.length;
+    index.offsets.push(index.size);
+    index.size += Buffer.byteLength(line);
+    return index.offsets.length;
   }
 
   async function readJsonl(rel: string, sinceSeq: number, limit: number): Promise<unknown[]> {
-    const offsets = await openJsonl(rel);
-    const picked = offsets.slice(sinceSeq, sinceSeq + limit);
-    if (!picked.length) return [];
-    const buf = await io.readBuffer(absPath(root, rel));
-    return picked.map((offset, index) => {
-      const next = offsets[sinceSeq + index + 1] ?? buf.length;
-      const line = buf.subarray(offset, next).toString("utf8").replace(/\n$/, "");
-      return JSON.parse(line);
+    const { offsets, size } = await indexLog(rel);
+    const last = Math.min(sinceSeq + limit, offsets.length);
+    if (sinceSeq >= last) return [];
+    const start = offsets[sinceSeq];
+    const end = offsets[last] ?? size;
+    const buf = Buffer.allocUnsafe(end - start);
+    const file = await open(absPath(root, rel), "r");
+    try {
+      let position = start;
+      while (position < end) {
+        const { bytesRead } = await file.read(buf, position - start, end - position, position);
+        if (!bytesRead) throw new Error("消息记录意外截断");
+        position += bytesRead;
+      }
+    } finally {
+      await file.close();
+    }
+    return offsets.slice(sinceSeq, last).map((offset, i) => {
+      const next = i + sinceSeq + 1 === last ? end : offsets[i + sinceSeq + 1];
+      return JSON.parse(buf.toString("utf8", offset - start, next - start));
     });
   }
 
@@ -299,9 +347,9 @@ export function createStore(dataRoot: string, io: StoreIo = defaultIo) {
   }
 
   return {
-    root, exists, readText, writeText, readJson, writeJson, readHubConfig, writeHubConfig, removeTeam, withLock,
+    root, exists, readText, writeText, readJson, writeJson, readHubConfig, writeHubConfig, removeProject, withLock,
     listDir, stat: statRel, openJsonl, appendJsonl, readJsonl,
-    appendBinary, readBinary, remove, renameRel, ensureDir, kind,
+    streamBinary, writeBinary, copyBinary, readBinary, remove, renameRel, ensureDir, kind,
     sockDir, controlSocketPath, hubAgentSocketPath, agentSocketPath, ensureSockDir, unlinkSocket, readAsset, clientVersion,
   };
 }

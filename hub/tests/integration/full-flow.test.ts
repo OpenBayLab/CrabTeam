@@ -56,11 +56,14 @@ describe("full flow", () => {
     const bound = await json(port, "/v1/bind", { method: "POST", body: { code: (await started.auth.createAdmin("管理员")).code } });
     expect(bound.status).toBe(200);
     const adminToken = String(bound.payload.access_token);
+    const createdTeam = await json(port, "/v1/teams", { method: "POST", token: adminToken, body: { name: "研发组" } });
+    expect(createdTeam.status).toBe(200);
+    const teamId = String(createdTeam.payload.team_id);
     const adminId = String((bound.payload.user as { user_id: string }).user_id);
 
-    const created = await json(port, "/v1/teams", { method: "POST", token: adminToken, body: { name: "发布", utc_offset: 8 } });
+    const created = await json(port, `/v1/teams/${teamId}/projects`, { method: "POST", token: adminToken, body: { name: "发布", utc_offset: 8 } });
     expect(created.status).toBe(200);
-    const teamId = String(created.payload.team_id);
+    const projectId = String(created.payload.project_id);
     const groupId = (created.payload.conversations as { conversation_id: string; type: string }[])
       .find((item) => item.type === "group")?.conversation_id ?? "";
 
@@ -69,12 +72,15 @@ describe("full flow", () => {
       token: adminToken,
       body: { display_name: "B" },
     });
+    expect((await json(port, `/v1/projects/${projectId}/members`, {
+      method: "POST", token: adminToken, body: { invite_ids: [invited.payload.invite_id] },
+    })).status).toBe(200);
     const joined = await json(port, "/v1/join", { method: "POST", body: { code: codeOf(String(invited.payload.url)) } });
     expect(joined.status).toBe(200);
     const memberToken = String(joined.payload.access_token);
     const memberId = String((joined.payload.user as { user_id: string }).user_id);
 
-    const drafted = await json(port, `/v1/teams/${teamId}/plan/drafts`, {
+    const drafted = await json(port, `/v1/projects/${projectId}/plan/drafts`, {
       method: "POST",
       token: adminToken,
       body: {
@@ -94,14 +100,14 @@ describe("full flow", () => {
       },
     });
     expect(drafted.status).toBe(200);
-    const confirmed = await json(port, `/v1/teams/${teamId}/plan/drafts/${String(drafted.payload.draft_id)}/confirm`, {
+    const confirmed = await json(port, `/v1/projects/${projectId}/plan/drafts/${String(drafted.payload.draft_id)}/confirm`, {
       method: "POST",
       token: adminToken,
     });
     expect(confirmed.status).toBe(200);
     expect(confirmed.payload.version).toBe(1);
 
-    const put = await json(port, `/v1/teams/${teamId}/progress`, {
+    const put = await json(port, `/v1/projects/${projectId}/progress`, {
       method: "PUT",
       token: adminToken,
       body: {
@@ -138,30 +144,30 @@ describe("full flow", () => {
       body: { text: "@manager 交付", mentions: ["manager"], file_ids: [fileId] },
     });
     expect(sent.status).toBe(200);
-    const submitted = await json(port, `/v1/teams/${teamId}/project`, { token: adminToken });
+    const submitted = await json(port, `/v1/projects/${projectId}/overview`, { token: adminToken });
     const todo = (submitted.payload.progress as { todos: { id: string; status: string }[] }).todos.find((item) => item.id === "T1");
     expect(todo?.status).toBe("submitted");
 
-    const copied = await json(port, `/v1/teams/${teamId}/drive/copy`, {
+    const copied = await json(port, `/v1/projects/${projectId}/drive/copy`, {
       method: "POST",
       token: adminToken,
       body: { file_id: fileId, path: "交付物/report.md", as: "manager" },
     });
     expect(copied.status).toBe(200);
 
-    const done = await json(port, `/v1/teams/${teamId}/progress/todos/T1`, {
+    const done = await json(port, `/v1/projects/${projectId}/progress/todos/T1`, {
       method: "PATCH",
       token: adminToken,
       body: { status: "done", note: "已归档" },
     });
     expect(done.status).toBe(200);
-    expect((await json(port, `/v1/teams/${teamId}/milestones/M1/status`, {
+    expect((await json(port, `/v1/projects/${projectId}/milestones/M1/status`, {
       method: "POST",
       token: adminToken,
       body: { status: "done" },
     })).status).toBe(200);
 
-    const view = await json(port, `/v1/teams/${teamId}/project`, { token: memberToken });
+    const view = await json(port, `/v1/projects/${projectId}/overview`, { token: memberToken });
     expect(view.payload.status).toBe("待验收");
   });
 });

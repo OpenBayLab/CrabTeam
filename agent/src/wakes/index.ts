@@ -1,3 +1,5 @@
+import type { TimePoint } from "../../../shared/deadlines.js";
+export { timePointsFromProject } from "../../../shared/deadlines.js";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { createLock, readJsonFile, writeJsonFile } from "../io.js";
@@ -12,54 +14,14 @@ export interface Wake {
   ref: Record<string, unknown>;
 }
 
-export interface TimePoint {
-  kind: "todo_check" | "milestone_deadline" | "final_deadline";
-  at: number;
-  todo_id?: string;
-  milestone_id?: string;
-}
-
 interface FileShape {
   wakes: Wake[];
 }
 
 const SCHEDULE_LIMIT = 10;
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-}
-
 function pointSig(point: { kind?: unknown; todo_id?: unknown; milestone_id?: unknown; at?: unknown }): string {
   return `${String(point.kind ?? "")}|${String(point.todo_id ?? "")}|${String(point.milestone_id ?? "")}|${String(point.at ?? "")}`;
-}
-
-export function timePointsFromProject(project: Record<string, unknown>, cursor: number | null): TimePoint[] {
-  const plan = asRecord(project.plan);
-  if (!plan) return [];
-  const progress = asRecord(project.progress);
-  const states = asRecord(progress?.milestone_states) ?? {};
-  const start = typeof cursor === "number" ? cursor : Number.NEGATIVE_INFINITY;
-  const points: TimePoint[] = [];
-  const todos = Array.isArray(progress?.todos) ? progress.todos : [];
-  for (const item of todos) {
-    const todo = asRecord(item);
-    if (!todo || todo.status === "done" || todo.status === "cancelled") continue;
-    if (typeof todo.check_at !== "number") continue;
-    points.push({ kind: "todo_check", todo_id: String(todo.id ?? ""), at: todo.check_at });
-  }
-  const milestones = Array.isArray(plan.milestones) ? plan.milestones : [];
-  for (const item of milestones) {
-    const milestone = asRecord(item);
-    if (!milestone) continue;
-    const id = String(milestone.id ?? "");
-    if (states[id] === "done" || states[id] === "missed") continue;
-    if (typeof milestone.deadline !== "number") continue;
-    points.push({ kind: "milestone_deadline", milestone_id: id, at: milestone.deadline });
-  }
-  if (typeof plan.final_deadline === "number") {
-    points.push({ kind: "final_deadline", at: plan.final_deadline });
-  }
-  return points.filter((item) => item.at > start);
 }
 
 export function createWakes(root: string) {

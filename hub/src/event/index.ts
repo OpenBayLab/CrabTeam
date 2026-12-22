@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 export interface HubEvent {
   type: string;
   team_id?: string;
+  project_id?: string;
   conversation_id?: string;
   message_id?: string;
   seq?: number;
@@ -10,13 +11,16 @@ export interface HubEvent {
   online?: boolean;
   reason?: string;
   agent_type?: string;
+  progress?: { started_ms: number; step: number; action: string };
+  upload_id?: string;
+  received?: number;
   status?: string;
   error?: string;
   next_wake_at?: string | null;
 }
 
-export interface PresenceTeam {
-  team_id: string;
+export interface PresenceProject {
+  project_id: string;
   user_ids: string[];
 }
 
@@ -45,7 +49,8 @@ export function createEvent(opts: {
   ringSize: number;
   now?: () => number;
   presenceTimeoutMs?: number;
-  roster?: () => Promise<PresenceTeam[]>;
+  teamOwner?: (userId: string) => Promise<{ team_id: string; user_id: string } | undefined>;
+  roster?: () => Promise<PresenceProject[]>;
   schedule?: (fn: () => void, ms: number) => unknown;
   cancel?: (handle: unknown) => void;
   onPresence?: (userId: string, online: boolean) => void;
@@ -86,6 +91,7 @@ export function createEvent(opts: {
   function publish(userIds: string[], event: HubEvent): void {
     for (const userId of new Set(userIds)) {
       const current = ring(userId);
+      if (event.type === "project.removed") current.items = current.items.filter(item => item.event.project_id !== event.project_id);
       const n = current.next;
       current.next += 1;
       current.items.push({ n, event });
@@ -99,13 +105,15 @@ export function createEvent(opts: {
   }
 
   async function broadcast(userId: string, isOnline: boolean): Promise<void> {
+    const admin = await opts.teamOwner?.(userId);
+    if (admin) publish([admin.user_id], { type: "team.changed", team_id: admin.team_id });
     if (!opts.roster) return;
-    const teams = await opts.roster();
-    for (const team of teams) {
-      if (!team.user_ids.includes(userId)) continue;
-      publish(team.user_ids, {
+    const projects = await opts.roster();
+    for (const project of projects) {
+      if (!project.user_ids.includes(userId)) continue;
+      publish(project.user_ids, {
         type: "presence.changed",
-        team_id: team.team_id,
+        project_id: project.project_id,
         user_id: userId,
         online: isOnline,
       });

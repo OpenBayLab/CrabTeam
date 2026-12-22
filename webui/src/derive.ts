@@ -2,6 +2,7 @@ import { formatLocal, parseLocal } from "../../shared/time";
 import type { TranslateFn } from "./i18n";
 import type {
   AnswerItem,
+  AgentProgress,
   Conversation,
   HubInfo,
   Member,
@@ -9,9 +10,9 @@ import type {
   Message,
   Participant,
   PlanDoc,
-  ProjectView,
+  ProgressView,
   Sender,
-  Team,
+  Project,
   Todo,
 } from "./types";
 
@@ -19,14 +20,14 @@ export type GuideKind = "submit" | "resubmit" | "review" | "question" | "plan" |
 
 export type BoardPendingItem = {
   key: string;
-  team: Team;
+  project: Project;
   conv: Conversation;
   seq: number;
   kind: "question" | "plan" | "setup" | "error";
   title: string;
   cta: string;
   btnIc: string;
-  openSettingsTab?: "team";
+  openSettingsTab?: "settings";
 };
 
 export function hubText(status: string | undefined, t: TranslateFn): string {
@@ -56,33 +57,33 @@ export function msStatusLabel(status: string | undefined, t: TranslateFn): strin
   return status || "";
 }
 
-export function memberBy(team: Team, id: string) {
-  return (team.members || []).find((item) => item.user_id === id)
-    || (team.former_members || []).find((item) => item.user_id === id)
+export function memberBy(project: Project, id: string) {
+  return (project.members || []).find((item) => item.user_id === id)
+    || (project.former_members || []).find((item) => item.user_id === id)
     || null;
 }
 
-export function memberName(team: Team, id: string, t?: TranslateFn): string {
-  return memberBy(team, id)?.display_name || (t ? t("common.member") : "Member");
+export function memberName(project: Project, id: string, t?: TranslateFn): string {
+  return memberBy(project, id)?.display_name || (t ? t("common.member") : "Member");
 }
 
-export function todoOwnerName(team: Team, who: string, t: TranslateFn): string {
-  return who === "manager" ? "manager" : memberName(team, who, t);
+export function todoOwnerName(project: Project, who: string, t: TranslateFn): string {
+  return who === "manager" ? "manager" : memberName(project, who, t);
 }
 
-export function isSelfAvatar(team: Team, conv: Conversation): boolean {
+export function isSelfAvatar(project: Project, conv: Conversation): boolean {
   if (conv.type !== "avatar_dm") return false;
   const member = (conv.participants || []).find((part) => part.kind === "member");
   const avatar = (conv.participants || []).find((part) => part.kind === "avatar");
-  return !!member && !!avatar && member.member_id === team.self_user_id && avatar.member_id === team.self_user_id;
+  return !!member && !!avatar && member.member_id === project.self_user_id && avatar.member_id === project.self_user_id;
 }
 
-export function isMineAvatar(team: Team, conv: Conversation): boolean {
-  return (conv.participants || []).some((part) => part.kind === "avatar" && part.member_id === team.self_user_id);
+export function isMineAvatar(project: Project, conv: Conversation): boolean {
+  return (conv.participants || []).some((part) => part.kind === "avatar" && part.member_id === project.self_user_id);
 }
 
-export function otherAvatar(team: Team, conv: Conversation): Participant | null {
-  return (conv.participants || []).find((part) => part.kind === "avatar" && part.member_id !== team.self_user_id) || null;
+export function otherAvatar(project: Project, conv: Conversation): Participant | null {
+  return (conv.participants || []).find((part) => part.kind === "avatar" && part.member_id !== project.self_user_id) || null;
 }
 
 const NAME_BAD = /[\s/\\:@#?&=%<>"'*|]/;
@@ -94,92 +95,80 @@ export function nameIssue(value: string, t: TranslateFn): string {
   return "";
 }
 
-export function isAdmin(team: Team, hubs: HubInfo[]): boolean {
-  const mine = hubs.find((hub) => hub.hub_id === team.hub_id)?.my_admin || "";
-  return !!mine && team.owner === mine;
+export function isAdmin(project: Project, hubs: HubInfo[]): boolean {
+  return project.role === "admin" && hubs.some(hub => hub.hub_id === project.hub_id && hub.my_admin);
 }
 
-export function adminMember(team: Team): Member | null {
-  return (team.members || []).find((member) => member.is_admin) || null;
+export function adminMember(project: Project): Member | null {
+  return (project.members || []).find((member) => member.is_admin) || null;
 }
 
-export function dmPeer(team: Team, conv: Conversation): Participant | null {
-  return (conv.participants || []).find((part) => part.kind === "member" && part.member_id !== team.self_user_id) || null;
+export function dmPeer(project: Project, conv: Conversation): Participant | null {
+  return (conv.participants || []).find((part) => part.kind === "member" && part.member_id !== project.self_user_id) || null;
 }
 
-export function peerAgent(team: Team, peerId: string): "manager" | "avatar" {
-  const admin = adminMember(team);
-  return admin && admin.user_id === peerId ? "manager" : "avatar";
+export function agentOn(project: Project, peerId: string): boolean {
+  return !!memberBy(project, peerId)?.avatar_enabled;
 }
 
-export function agentOn(team: Team, peerId: string): boolean {
-  if (peerAgent(team, peerId) === "manager") return !!team.manager?.enabled;
-  return !!memberBy(team, peerId)?.avatar_enabled;
-}
-
-export function rowKey(team: Team, conv: Conversation, hubs: HubInfo[]): string {
-  if (conv.type === "group") return `g:${conv.conversation_id}`;
-  if (isSelfAvatar(team, conv)) return "self";
-  if (conv.readonly || isMineAvatar(team, conv)) return `ro:${conv.conversation_id}`;
-  if (conv.type === "manager_dm") {
-    if (isAdmin(team, hubs)) return "mgr";
-    const admin = adminMember(team);
-    return admin?.user_id ? `p:${admin.user_id}` : "mgr";
-  }
+export function rowKey(project: Project, conv: Conversation): string {
+  if (conv.type === "group") return `g:${conv.conversationKey}`;
+  if (isSelfAvatar(project, conv)) return "self";
+  if (conv.readonly || isMineAvatar(project, conv)) return `ro:${conv.conversationKey}`;
+  if (conv.type === "manager_dm") return "mgr";
   if (conv.type === "member_dm") {
-    const peer = dmPeer(team, conv);
-    return `p:${peer?.member_id || conv.conversation_id}`;
+    const peer = dmPeer(project, conv);
+    return `p:${peer?.member_id || conv.conversationKey}`;
   }
   if (conv.type === "avatar_dm") {
-    const other = otherAvatar(team, conv);
-    return `p:${other?.member_id || conv.conversation_id}`;
+    const other = otherAvatar(project, conv);
+    return `p:${other?.member_id || conv.conversationKey}`;
   }
-  return `c:${conv.conversation_id}`;
+  return `c:${conv.conversationKey}`;
 }
 
-export function teamPath(team: Team, hubs: HubInfo[]): string {
-  const hub = hubs.find((item) => item.hub_id === team.hub_id);
-  const hubName = hub?.name || team.hub_name || "";
-  if (hubName && team.owner) return `${hubName}/${team.owner}`;
-  return team.owner || hubName;
+export function projectPath(project: Project, hubs: HubInfo[]): string {
+  const hub = hubs.find((item) => item.hub_id === project.hub_id);
+  const hubName = hub?.name || project.hub_name || "";
+  return `${hubName} / ${project.team_name}`;
 }
 
 export function nsLabel(hub: HubInfo): string {
   return hub.my_admin ? `${hub.name}/${hub.my_admin}` : hub.name;
 }
 
-export function convTitle(team: Team, conv: Conversation, t: TranslateFn): string {
+export function convTitle(project: Project, conv: Conversation, t: TranslateFn): string {
   if (conv.type === "group") return t("conv.group");
   if (conv.type === "manager_dm") {
     if (!conv.readonly) return "manager";
-    const peer = dmPeer(team, conv);
-    return peer ? t("conv.memberWithManager", { name: memberName(team, peer.member_id || "", t) }) : "manager";
+    const peer = dmPeer(project, conv);
+    return peer ? t("conv.memberWithManager", { name: memberName(project, peer.member_id || "", t) }) : "manager";
   }
   if (conv.type === "manager_avatar") {
     const avatar = (conv.participants || []).find((part) => part.kind === "avatar");
-    if (avatar && avatar.member_id === team.self_user_id) return t("conv.managerToMyAvatar");
-    return t("conv.managerToMemberAvatar", { name: memberName(team, avatar?.member_id || "", t) });
+    if (avatar && avatar.member_id === project.self_user_id) return t("conv.managerToMyAvatar");
+    return t("conv.managerToMemberAvatar", { name: memberName(project, avatar?.member_id || "", t) });
   }
   if (conv.type === "member_dm") {
-    const peer = dmPeer(team, conv);
-    return peer ? memberName(team, peer.member_id || "", t) : t("conv.dm");
+    const peer = dmPeer(project, conv);
+    return peer ? memberName(project, peer.member_id || "", t) : t("conv.dm");
   }
   if (conv.type === "avatar_dm") {
-    if (isSelfAvatar(team, conv)) return t("conv.myAvatar");
-    const other = otherAvatar(team, conv);
+    if (isSelfAvatar(project, conv)) return t("conv.myAvatar");
+    const other = otherAvatar(project, conv);
     const member = (conv.participants || []).find((part) => part.kind === "member");
-    if (isMineAvatar(team, conv) && other) return t("conv.avatarToMyAvatar", { name: memberName(team, other.member_id || "", t) });
-    if (isMineAvatar(team, conv)) return t("conv.memberToMyAvatar", { name: memberName(team, member?.member_id || "", t) });
-    return t("conv.memberAvatar", { name: memberName(team, other?.member_id || "", t) });
+    if (isMineAvatar(project, conv) && other) return t("conv.avatarToMyAvatar", { name: memberName(project, other.member_id || "", t) });
+    if (isMineAvatar(project, conv)) return t("conv.memberToMyAvatar", { name: memberName(project, member?.member_id || "", t) });
+    return t("conv.memberAvatar", { name: memberName(project, other?.member_id || "", t) });
   }
   return t("conv.default");
 }
 
-export function convRank(team: Team, conv: Conversation, hubs: HubInfo[]): number {
-  if (isSelfAvatar(team, conv)) return 0;
-  if (conv.type === "manager_dm" && !conv.readonly && isAdmin(team, hubs)) return 0;
+export function convRank(project: Project, conv: Conversation, hubs: HubInfo[]): number {
+  if (isSelfAvatar(project, conv)) return 0;
+  if (conv.type === "manager_dm" && !conv.readonly && isAdmin(project, hubs)) return 0;
   if (conv.type === "group") return 1;
-  if (conv.readonly || isMineAvatar(team, conv)) return 3;
+  if (conv.readonly || isMineAvatar(project, conv)) return 3;
   return 2;
 }
 
@@ -189,12 +178,12 @@ export function rowIsAi(row: ConvRow): boolean {
   return row.key === "self" || row.key === "mgr";
 }
 
-export function rowTitle(team: Team, row: ConvRow, t: TranslateFn): string {
+export function rowTitle(project: Project, row: ConvRow, t: TranslateFn): string {
   if (row.key === "self") return t("conv.myAvatar");
   if (row.key === "mgr") return "manager";
-  if (row.key.startsWith("p:")) return memberName(team, row.key.slice(2), t);
+  if (row.key.startsWith("p:")) return memberName(project, row.key.slice(2), t);
   const conv = row.convs[0];
-  return conv ? convTitle(team, conv, t) : t("conv.default");
+  return conv ? convTitle(project, conv, t) : t("conv.default");
 }
 
 function stampMs(value: string | undefined, off: number): number {
@@ -213,7 +202,7 @@ export function rowLastMsg(
   let latest: Message | null = null;
   let latestConv: Conversation | null = null;
   for (const conv of row.convs) {
-    const list = messagesByConv[conv.conversation_id] || [];
+    const list = messagesByConv[conv.conversationKey] || [];
     const last = list[list.length - 1];
     if (last && (!latest || String(last.created_at) > String(latest.created_at))) {
       latest = last;
@@ -226,7 +215,7 @@ export function rowLastMsg(
 function rowLastStamp(row: ConvRow, off: number, messagesByConv: Record<string, Message[]>): number {
   let max = 0;
   for (const conv of row.convs) {
-    const list = messagesByConv[conv.conversation_id] || [];
+    const list = messagesByConv[conv.conversationKey] || [];
     const last = list[list.length - 1];
     const ts = last ? stampMs(last.created_at, off) : 0;
     if (ts > max) max = ts;
@@ -234,48 +223,48 @@ function rowLastStamp(row: ConvRow, off: number, messagesByConv: Record<string, 
   return max;
 }
 
-export function teamRows(
-  team: Team,
+export function projectRows(
+  project: Project,
   hubs: HubInfo[],
   messagesByConv: Record<string, Message[]> = {},
 ): ConvRow[] {
   const groups = new Map<string, ConvRow>();
-  for (const conv of team.conversations || []) {
-    const key = rowKey(team, conv, hubs);
+  for (const conv of project.conversations || []) {
+    const key = rowKey(project, conv);
     const row = groups.get(key) || { key, convs: [] };
     row.convs.push(conv);
     groups.set(key, row);
   }
   return [...groups.values()].sort((a, b) => {
-    const ra = Math.min(...a.convs.map((conv) => convRank(team, conv, hubs)));
-    const rb = Math.min(...b.convs.map((conv) => convRank(team, conv, hubs)));
+    const ra = Math.min(...a.convs.map((conv) => convRank(project, conv, hubs)));
+    const rb = Math.min(...b.convs.map((conv) => convRank(project, conv, hubs)));
     if (ra !== rb) return ra - rb;
-    return rowLastStamp(b, team.utc_offset, messagesByConv) - rowLastStamp(a, team.utc_offset, messagesByConv);
+    return rowLastStamp(b, project.utc_offset, messagesByConv) - rowLastStamp(a, project.utc_offset, messagesByConv);
   });
 }
 
 export function rowUnread(row: ConvRow, activeConvId = ""): number {
   return row.convs.reduce((sum, conv) => (
-    conv.conversation_id === activeConvId ? sum : sum + unread(conv)
+    conv.conversationKey === activeConvId ? sum : sum + unread(conv)
   ), 0);
 }
 
-export function teamChatUnread(team: Team, hubs: HubInfo[], activeConvId = ""): { live: number; ro: number } {
-  const rows = teamRows(team, hubs);
+export function projectChatUnread(project: Project, hubs: HubInfo[], activeConvId = ""): { live: number; ro: number } {
+  const rows = projectRows(project, hubs);
   const live = rows.filter((row) => !row.key.startsWith("ro:")).reduce((n, row) => n + rowUnread(row, activeConvId), 0);
   const ro = rows.filter((row) => row.key.startsWith("ro:")).reduce((n, row) => n + rowUnread(row, activeConvId), 0);
   return { live, ro };
 }
 
-export function pickRowConv(team: Team, row: ConvRow, currentId: string): Conversation | null {
-  const hit = row.convs.find((conv) => conv.conversation_id === currentId);
+export function pickRowConv(project: Project, row: ConvRow, currentId: string): Conversation | null {
+  const hit = row.convs.find((conv) => conv.conversationKey === currentId);
   if (hit) return hit;
   if (!row.key.startsWith("p:")) return row.convs[0] || null;
   const peerId = row.key.slice(2);
   const person = row.convs.find((conv) => conv.type === "member_dm");
   const agent = row.convs.find((conv) => conv.type !== "member_dm");
   if (person) return person;
-  if (agent && agentOn(team, peerId)) return agent;
+  if (agent && agentOn(project, peerId)) return agent;
   return row.convs[0] || null;
 }
 
@@ -303,6 +292,19 @@ export function clock(value?: string): string {
 export function dayLabel(value: string | undefined, t: TranslateFn): string {
   const match = localParts(value);
   return match ? t("time.day", { year: Number(match[1]), month: Number(match[2]), day: Number(match[3]) }) : "";
+}
+
+export function fileIcon(name: string) {
+  switch (name.split(".").pop()?.toLowerCase()) {
+    case "pdf": return "file-pdf";
+    case "zip": return "file-zip";
+    case "ppt": case "pptx": return "file-ppt";
+    case "doc": case "docx": return "file-doc";
+    case "mp4": case "mov": case "webm": return "file-video";
+    case "png": case "jpg": case "jpeg": case "gif": case "webp": return "file-image";
+    case "xls": case "xlsx": case "csv": return "file-xls";
+    default: return "file";
+  }
 }
 
 export function sizeText(n?: number): string {
@@ -371,95 +373,85 @@ export function isLate(todo: Todo, off: number): boolean {
   }
 }
 
-function avatarAvailable(team: Team, memberId: string): boolean {
-  const member = memberBy(team, memberId);
+function avatarAvailable(project: Project, memberId: string): boolean {
+  const member = memberBy(project, memberId);
   return !!(member?.online && member.avatar_enabled);
 }
 
-export function peerOnline(team: Team, conv: Conversation): boolean {
-  if (isSelfAvatar(team, conv)) return true;
+export function peerOnline(project: Project, conv: Conversation): boolean {
+  if (isSelfAvatar(project, conv)) return true;
+  if (conv.type === "manager_dm" && project.role !== "admin") return !!(project.manager?.enabled && adminMember(project)?.online);
   if (conv.type === "member_dm") {
-    const peer = (conv.participants || []).find((part) => part.kind === "member" && part.member_id !== team.self_user_id);
-    return !!(peer && memberBy(team, peer.member_id || "")?.online);
+    const peer = (conv.participants || []).find((part) => part.kind === "member" && part.member_id !== project.self_user_id);
+    return !!(peer && memberBy(project, peer.member_id || "")?.online);
   }
   if (conv.type === "avatar_dm" || conv.type === "manager_avatar") {
     const avatar = (conv.participants || []).find((part) => part.kind === "avatar");
-    return !!(avatar && avatarAvailable(team, avatar.member_id || ""));
+    return !!(avatar && avatarAvailable(project, avatar.member_id || ""));
   }
-  return team.hub_status === "connected";
+  return project.hub_status === "connected";
 }
 
 export type ConvAgentInfo = {
+  progress?: AgentProgress;
   tone: "working" | "idle" | "error" | "off";
   icon: string;
   text: string;
 };
 
-function buildAgentInfo(
-  name: string,
-  enabled: boolean,
-  online: boolean,
-  status: string,
-  isOwner: boolean,
-  t: TranslateFn,
-): ConvAgentInfo {
-  if (!enabled) return { tone: "off", icon: "minus-circle", text: t("agentBar.disabled", { name }) };
-  if (!isOwner) {
-    if (!online || status === "offline") return { tone: "off", icon: "minus-circle", text: t("agentBar.offline", { name }) };
-    return { tone: "idle", icon: "check-circle", text: t("agentBar.online", { name }) };
+function activityLabel(action?: string) {
+  switch (action) {
+    case "model": return "agentBar.model";
+    case "Read": case "LS": case "Glob": case "Grep": return "agentBar.read";
+    case "Bash": case "BashStart": case "BashPoll": case "SandboxImport": return "agentBar.verify";
+    case "Write": case "Edit": case "Cp": case "Mv": case "Mkdir": case "Rm": case "SandboxExport": return "agentBar.files";
+    case "get_project": case "list_messages": return "agentBar.lookup";
+    case "send_message": case "reply_message": case "ask_questions": return "agentBar.send";
+    default: return "agentBar.running";
   }
-  if (status === "running") return { tone: "working", icon: "circle-notch spin", text: t("agentBar.running", { name }) };
-  if (status === "queued") return { tone: "working", icon: "circle-notch spin", text: t("agentBar.queued", { name }) };
-  if (status === "error") return { tone: "error", icon: "warning-circle", text: t("agentBar.error", { name }) };
-  if (!online || status === "offline") return { tone: "off", icon: "minus-circle", text: t("agentBar.offline", { name }) };
-  return { tone: "idle", icon: "check-circle", text: t("agentBar.idle", { name }) };
 }
 
 export function convAgentInfo(
-  team: Team | null,
+  project: Project | null,
   conv: Conversation | null,
   hubs: HubInfo[],
   t: TranslateFn,
 ): ConvAgentInfo | null {
-  if (!team || !conv || conv.closed || conv.type === "member_dm") return null;
-  if (conv.type === "manager_dm" || conv.type === "group") {
-    const enabled = Boolean(team.manager?.enabled);
-    const mine = isAdmin(team, hubs);
-    const adminOn = mine ? team.hub_status === "connected" : Boolean(adminMember(team)?.online);
-    return buildAgentInfo("manager", enabled, adminOn, team.manager?.status || "idle", mine, t);
+  if (!project || !conv || conv.closed) return null;
+  const admin = isAdmin(project, hubs);
+  if (admin) {
+    if (conv.type !== "manager_dm" && conv.type !== "group") return null;
+  } else if ((conv.type !== "avatar_dm" && conv.type !== "manager_avatar") || !isMineAvatar(project, conv)) {
+    return null;
   }
-  if (conv.type === "avatar_dm" || conv.type === "manager_avatar") {
-    const avatar = (conv.participants || []).find((part) => part.kind === "avatar");
-    if (!avatar?.member_id) return null;
-    const ownerId = avatar.member_id;
-    const mine = ownerId === team.self_user_id;
-    const owner = memberBy(team, ownerId);
-    const name = mine ? t("conv.myAvatar") : t("conv.memberAvatar", { name: memberName(team, ownerId, t) });
-    const enabled = mine ? Boolean(team.avatar?.enabled) : Boolean(owner?.avatar_enabled);
-    const online = mine ? team.hub_status === "connected" : Boolean(owner?.online);
-    const status = mine ? (team.avatar?.status || "idle") : "idle";
-    return buildAgentInfo(name, enabled, online, status, mine, t);
-  }
-  return null;
+  const name = admin ? "manager" : t("conv.myAvatar");
+  const agent = admin ? project.manager : project.avatar;
+  if (!agent?.enabled) return { tone: "off", icon: "minus-circle", text: t("agentBar.disabled", { name }) };
+  const { status, progress } = agent;
+  if (project.hub_status !== "connected" || status === "offline") return { tone: "off", icon: "minus-circle", text: t("agentBar.offline", { name }) };
+  if (status === "running") return { tone: "working", icon: "circle-notch spin", text: t(activityLabel(progress?.action), { name }), progress };
+  if (status === "queued") return { tone: "working", icon: "circle-notch spin", text: t("agentBar.queued", { name }) };
+  if (status === "error") return { tone: "error", icon: "warning-circle", text: t("agentBar.error", { name }) };
+  return { tone: "idle", icon: "check-circle", text: t("agentBar.idle", { name }) };
 }
 
-export function senderName(team: Team, sender: Sender, t: TranslateFn): string {
+export function senderName(project: Project, sender: Sender, t: TranslateFn): string {
   if (sender.kind === "manager") return "manager";
   if (sender.kind === "avatar") {
-    if (sender.member_id === team.self_user_id) return t("conv.myAvatar");
-    return t("conv.senderAvatar", { name: memberName(team, sender.member_id || "", t) });
+    if (sender.member_id === project.self_user_id) return t("conv.myAvatar");
+    return t("conv.senderAvatar", { name: memberName(project, sender.member_id || "", t) });
   }
-  if (sender.kind === "member") return memberName(team, sender.member_id || "", t);
+  if (sender.kind === "member") return memberName(project, sender.member_id || "", t);
   return "";
 }
 
-export function isRightSideMsg(team: Team, conv: Conversation, sender: Sender, hubs: HubInfo[]): boolean {
-  const isRo = Boolean(conv.readonly || (isMineAvatar(team, conv) && !isSelfAvatar(team, conv)));
+export function isRightSideMsg(project: Project, conv: Conversation, sender: Sender, hubs: HubInfo[]): boolean {
+  const isRo = Boolean(conv.readonly || (isMineAvatar(project, conv) && !isSelfAvatar(project, conv)));
   if (isRo) {
-    if (isAdmin(team, hubs)) return sender.kind === "manager";
-    return sender.kind === "avatar" && sender.member_id === team.self_user_id;
+    if (isAdmin(project, hubs)) return sender.kind === "manager";
+    return sender.kind === "avatar" && sender.member_id === project.self_user_id;
   }
-  return sender.kind === "member" && sender.member_id === team.self_user_id;
+  return sender.kind === "member" && sender.member_id === project.self_user_id;
 }
 
 export function chosenText(item: AnswerItem | undefined, t: TranslateFn): string {
@@ -518,16 +510,16 @@ export function planDoneText(version: number, plan: PlanDoc | null, t: Translate
 }
 
 export function pendingCards(
-  team: Team | null,
+  project: Project | null,
   conv: Conversation | null,
   messages: Message[],
   hubs: HubInfo[],
   plan: PlanDoc | null,
   planLoaded: boolean,
 ): Message[] {
-  if (!team || !conv || conv.readonly || conv.closed) return [];
-  const admin = isAdmin(team, hubs);
-  const avatar = isSelfAvatar(team, conv);
+  if (!project || !conv || conv.readonly || conv.closed) return [];
+  const admin = isAdmin(project, hubs);
+  const avatar = isSelfAvatar(project, conv);
   return messages.filter((msg) => {
     if (msg.kind === "question_card" && msg.payload?.questions) {
       return !messages.some((item) => item.kind === "answer" && item.payload?.card_id === msg.message_id);
@@ -538,7 +530,7 @@ export function pendingCards(
         && !messages.some((item) => item.kind === "plan_confirm" && item.payload && item.seq > msg.seq);
     }
     if (msg.kind === "agent_setup") {
-      const agent = avatar ? team.avatar : team.manager;
+      const agent = avatar ? project.avatar : project.manager;
       return !(agent?.enabled && agent.dir?.trim());
     }
     if (msg.kind === "agent_error") return !msg.payload?.retried;
@@ -547,7 +539,7 @@ export function pendingCards(
 }
 
 export function convPendingList(
-  team: Team,
+  project: Project,
   conv: Conversation,
   messages: Message[],
   hubs: HubInfo[],
@@ -557,7 +549,7 @@ export function convPendingList(
 ): BoardPendingItem[] {
   if (conv.readonly || conv.closed) return [];
   const items: BoardPendingItem[] = [];
-  const admin = isAdmin(team, hubs);
+  const admin = isAdmin(project, hubs);
   const planMsgs = messages.filter((m) => m.kind === "plan_confirm" && m.payload);
   const latestPlanSeq = planMsgs.length ? Math.max(...planMsgs.map((m) => m.seq)) : null;
   for (const msg of messages) {
@@ -566,8 +558,8 @@ export function convPendingList(
       if (!answered) {
         const firstQ = msg.payload.questions[0]?.q || t("feed.managerQuestion");
         items.push({
-          key: `pending:${team.team_id}:${conv.conversation_id}:${msg.seq}`,
-          team,
+          key: `pending:${project.projectKey}:${conv.conversationKey}:${msg.seq}`,
+          project,
           conv,
           seq: msg.seq,
           kind: "question",
@@ -579,8 +571,8 @@ export function convPendingList(
     } else if (msg.kind === "plan_confirm" && msg.payload && latestPlanSeq !== null && msg.seq === latestPlanSeq) {
       if (admin && planLoaded && !isPlanDone(Number(msg.payload.version) || 0, plan)) {
         items.push({
-          key: `pending:${team.team_id}:${conv.conversation_id}:${msg.seq}`,
-          team,
+          key: `pending:${project.projectKey}:${conv.conversationKey}:${msg.seq}`,
+          project,
           conv,
           seq: msg.seq,
           kind: "plan",
@@ -590,25 +582,25 @@ export function convPendingList(
         });
       }
     } else if (msg.kind === "agent_setup") {
-      const who = isSelfAvatar(team, conv) ? "avatar" : "manager";
-      const ag = who === "avatar" ? team.avatar : team.manager;
+      const who = isSelfAvatar(project, conv) ? "avatar" : "manager";
+      const ag = who === "avatar" ? project.avatar : project.manager;
       if (!(ag?.enabled && ag.dir?.trim())) {
         items.push({
-          key: `pending:${team.team_id}:${conv.conversation_id}:${msg.seq}`,
-          team,
+          key: `pending:${project.projectKey}:${conv.conversationKey}:${msg.seq}`,
+          project,
           conv,
           seq: msg.seq,
           kind: "setup",
           title: t("board.setupPending", { who }),
           cta: t("board.goSetup"),
           btnIc: "ph-power",
-          openSettingsTab: "team",
+          openSettingsTab: "settings",
         });
       }
     } else if (msg.kind === "agent_error" && !msg.payload?.retried) {
       items.push({
-        key: `pending:${team.team_id}:${conv.conversation_id}:${msg.seq}`,
-        team,
+        key: `pending:${project.projectKey}:${conv.conversationKey}:${msg.seq}`,
+        project,
         conv,
         seq: msg.seq,
         kind: "error",
@@ -621,8 +613,8 @@ export function convPendingList(
   return items;
 }
 
-export function teamPendingItems(
-  team: Team,
+export function projectPendingItems(
+  project: Project,
   messagesByConv: Record<string, Message[]>,
   hubs: HubInfo[],
   plan: PlanDoc | null,
@@ -630,44 +622,44 @@ export function teamPendingItems(
   t: TranslateFn,
 ): BoardPendingItem[] {
   const out: BoardPendingItem[] = [];
-  for (const conv of team.conversations || []) {
+  for (const conv of project.conversations || []) {
     if (conv.readonly || conv.closed) continue;
-    const list = messagesByConv[conv.conversation_id] || [];
-    out.push(...convPendingList(team, conv, list, hubs, plan, planLoaded, t));
+    const list = messagesByConv[conv.conversationKey] || [];
+    out.push(...convPendingList(project, conv, list, hubs, plan, planLoaded, t));
   }
   return out;
 }
 
-export function isActionableTodo(team: Team, hubs: HubInfo[], todo: Todo | undefined): boolean {
+export function isActionableTodo(project: Project, hubs: HubInfo[], todo: Todo | undefined): boolean {
   if (!todo || todo.status === "done" || todo.status === "cancelled") return false;
-  if (todo.assignee === team.self_user_id) return true;
-  if (isAdmin(team, hubs) && todo.status === "submitted") return true;
+  if (todo.assignee === project.self_user_id) return true;
+  if (isAdmin(project, hubs) && todo.status === "submitted") return true;
   return false;
 }
 
-export function teamActionCount(
-  team: Team,
+export function projectActionCount(
+  project: Project,
   hubs: HubInfo[],
-  project: ProjectView | undefined,
+  overview: ProgressView | undefined,
   planLoaded: boolean,
   messagesByConv: Record<string, Message[]>,
   t: TranslateFn,
 ): number {
-  const todos = (project?.progress?.todos || []).filter((todo) => isActionableTodo(team, hubs, todo)).length;
-  const cards = teamPendingItems(team, messagesByConv, hubs, project?.plan ?? null, planLoaded, t).length;
+  const todos = (overview?.progress?.todos || []).filter((todo) => isActionableTodo(project, hubs, todo)).length;
+  const cards = projectPendingItems(project, messagesByConv, hubs, overview?.plan ?? null, planLoaded, t).length;
   return todos + cards;
 }
 
 export function findTodoSubmission(
-  team: Team,
+  project: Project,
   todo: Todo | undefined,
   messagesByConv: Record<string, Message[]>,
 ): { conv: Conversation; seq: number } | null {
   const wanted = new Set(todo?.files || []);
   if (!wanted.size) return null;
-  const convs = [...(team.conversations || [])].sort((a, b) => Number(!!a.readonly) - Number(!!b.readonly));
+  const convs = [...(project.conversations || [])].sort((a, b) => Number(!!a.readonly) - Number(!!b.readonly));
   for (const conv of convs) {
-    const msgs = messagesByConv[conv.conversation_id] || [];
+    const msgs = messagesByConv[conv.conversationKey] || [];
     for (let i = msgs.length - 1; i >= 0; i -= 1) {
       const msg = msgs[i];
       if ((msg.files || []).some((file) => wanted.has(file.file_id) || wanted.has(file.name))) {
@@ -678,10 +670,10 @@ export function findTodoSubmission(
   return null;
 }
 
-export function latestDraftVersion(team: Team, messagesByConv: Record<string, Message[]>): number {
+export function latestDraftVersion(project: Project, messagesByConv: Record<string, Message[]>): number {
   let maxVer = 0;
-  for (const conv of team.conversations || []) {
-    for (const msg of messagesByConv[conv.conversation_id] || []) {
+  for (const conv of project.conversations || []) {
+    for (const msg of messagesByConv[conv.conversationKey] || []) {
       if (msg.kind === "plan_confirm" && msg.payload) {
         const v = Number(msg.payload.version) || 0;
         if (v > maxVer) maxVer = v;
@@ -691,12 +683,12 @@ export function latestDraftVersion(team: Team, messagesByConv: Record<string, Me
   return maxVer;
 }
 
-export function mentionKeys(team: Team): string[] {
+export function mentionKeys(project: Project): string[] {
   const set = new Set<string>(["manager"]);
-  for (const item of team.members || []) {
+  for (const item of project.members || []) {
     if (item.display_name) set.add(item.display_name);
   }
-  for (const item of team.former_members || []) {
+  for (const item of project.former_members || []) {
     if (item.display_name) set.add(item.display_name);
   }
   return [...set].sort((a, b) => b.length - a.length);
@@ -780,25 +772,25 @@ function mentionedNames(text: string, keys: string[]): Set<string> {
   return hit;
 }
 
-export function mentionsIn(text: string, team: Team, conv: Conversation): string[] {
+export function mentionsIn(text: string, project: Project, conv: Conversation): string[] {
   const ids: string[] = [];
   const parts = conv.participants || [];
-  const matched = mentionedNames(text, mentionKeys(team));
+  const matched = mentionedNames(text, mentionKeys(project));
   if (parts.some((part) => part.kind === "manager") && matched.has("manager")) ids.push("manager");
-  for (const member of team.members || []) {
+  for (const member of project.members || []) {
     if (!matched.has(member.display_name)) continue;
     if (parts.some((part) => part.kind === "member" && part.member_id === member.user_id)) ids.push(member.user_id);
   }
   return ids;
 }
 
-export function mentionItems(team: Team, conv: Conversation, query: string): MentionItem[] {
+export function mentionItems(project: Project, conv: Conversation, query: string): MentionItem[] {
   const items: MentionItem[] = [];
   if ((conv.participants || []).some((part) => part.kind === "manager") && "manager".includes(query)) {
     items.push({ label: "manager", insert: "manager", id: "manager" });
   }
-  for (const member of team.members || []) {
-    if (member.user_id === team.self_user_id) continue;
+  for (const member of project.members || []) {
+    if (member.user_id === project.self_user_id) continue;
     if (!(conv.participants || []).some((part) => part.kind === "member" && part.member_id === member.user_id)) continue;
     if (!member.display_name.includes(query)) continue;
     items.push({ label: member.display_name, insert: member.display_name, id: member.user_id });
@@ -806,7 +798,7 @@ export function mentionItems(team: Team, conv: Conversation, query: string): Men
   return items;
 }
 
-export function normalizeTeam(raw: Team): Team {
+export function normalizeProject(raw: Project): Project {
   return {
     ...raw,
     language: raw.language === "zh-CN" ? "zh-CN" : "en",
@@ -814,20 +806,8 @@ export function normalizeTeam(raw: Team): Team {
     invites: raw.invites || [],
     former_members: raw.former_members || [],
     conversations: raw.conversations || [],
-    avatar: {
-      enabled: Boolean(raw.avatar?.enabled),
-      dir: raw.avatar?.dir || "",
-      status: raw.avatar?.status || "idle",
-      error: raw.avatar?.error || "",
-      next_wake_at: raw.avatar?.next_wake_at || "",
-    },
-    manager: {
-      enabled: Boolean(raw.manager?.enabled),
-      dir: raw.manager?.dir || "",
-      status: raw.manager?.status || "idle",
-      error: raw.manager?.error || "",
-      next_wake_at: raw.manager?.next_wake_at || "",
-    },
+    avatar: raw.role === "member" ? raw.avatar : undefined,
+    manager: raw.role === "admin" ? raw.manager : { enabled: raw.manager?.enabled },
   };
 }
 

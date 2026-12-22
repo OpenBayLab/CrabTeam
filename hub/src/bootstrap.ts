@@ -1,6 +1,9 @@
+import { createTeam, type TeamModule } from "./team/index.js";
 import { randomBytes } from "node:crypto";
+import { hubId } from "./shared/ids.js";
 import type { Server } from "node:http";
 import { stringify } from "yaml";
+import hubPackage from "../package.json" with { type: "json" };
 import { createAgentLink, type AgentLink } from "./agentlink/index.js";
 import { spawnAgent } from "./agentproc.js";
 import { createApi } from "./api/index.js";
@@ -8,13 +11,13 @@ import { createAuth, type Auth } from "./auth/index.js";
 import { createEvent, type EventModule } from "./event/index.js";
 import { createFiles, type FilesModule } from "./files/index.js";
 import { createMessage, type MessageModule } from "./message/index.js";
-import { createProject, type ProjectModule } from "./project/index.js";
+import { createPlanning, type PlanningModule } from "./planning/index.js";
 import { inviteUrl } from "./shared/invite-url.js";
-import { listenJsonLine, requestJsonLine } from "./shared/jsonline.js";
+import { listenJsonLine, requestJsonLine } from "../../shared/jsonline.js";
 import { AgentConfigSchema, HubConfigSchema, parseName, type AgentConfig, type HubConfig } from "./shared/schemas/index.js";
 import { assertPodman, createSandbox, type Sandbox, type SandboxFiles } from "./sandbox/index.js";
 import { createStore, type Store } from "./store/index.js";
-import { createTeam, type Actor, type TeamModule } from "./team/index.js";
+import { createProject, type Actor, type ProjectModule } from "./project/index.js";
 
 export interface LayoutOptions {
   publicUrl: string;
@@ -47,7 +50,8 @@ export function normalizePublicUrl(raw: string): string {
 export async function writeLayout(store: Store, opts: LayoutOptions): Promise<HubConfig> {
   if (await store.exists("hub.yaml")) throw new Error("数据目录已初始化");
   const config = HubConfigSchema.parse({
-    hub_id: `hub_${randomBytes(9).toString("base64url")}`,
+    hub_version: hubPackage.version,
+    hub_id: hubId(),
     name: parseName(opts.name),
     mode: opts.mode,
     public_url: normalizePublicUrl(opts.publicUrl),
@@ -64,6 +68,7 @@ export async function writeLayout(store: Store, opts: LayoutOptions): Promise<Hu
   await store.writeJson("users.json", { users: [] });
   await store.writeJson("tokens.json", { tokens: [] });
   await store.writeJson("codes.json", { codes: [] });
+  await store.writeText("invite.key", randomBytes(32).toString("base64url"));
   if (opts.mode === "cloud") {
     if (!opts.agent) throw new Error("云侧模式需要 llm 配置");
     if (!opts.sandboxImage) throw new Error("云侧模式缺少 sandbox_image");
@@ -77,36 +82,37 @@ export async function initHub(opts: LayoutOptions & { dataRoot: string }): Promi
   return writeLayout(store, opts);
 }
 
-function sandboxFiles(files: FilesModule, team: TeamModule): SandboxFiles {
-  async function actor(teamId: string): Promise<Actor> {
-    const row = await team.getTeam(teamId);
-    if (!row) throw new Error("没有这个 team");
-    return { user_id: row.owner_id, display_name: "owner", is_admin: true, team_id: null };
+function sandboxFiles(files: FilesModule, project: ProjectModule): SandboxFiles {
+  async function actor(projectId: string): Promise<Actor> {
+    const row = await project.getProject(projectId);
+    if (!row) throw new Error("项目不存在");
+    return { user_id: row.owner_id, display_name: "owner", is_admin: true, team_id: row.team_id };
   }
   return {
-    async read(teamId, agentPath) {
-      const who = await actor(teamId);
+    async read(projectId, agentPath) {
+      const who = await actor(projectId);
       if (agentPath.startsWith("/crabteam-private/")) {
         const rel = agentPath.slice("/crabteam-private/".length);
         const slash = rel.indexOf("/");
         const conversationId = slash > 0 ? rel.slice(0, slash) : "";
         const name = slash > 0 ? rel.slice(slash + 1) : "";
-        if (!conversationId.startsWith(`${teamId}.`)) throw new Error("会话不属于该 team");
+        if (!conversationId.startsWith(`${projectId}.`)) throw new Error("会话不属于该项目");
         const listed = await files.list(who, conversationId, "manager");
         const found = listed.find((item) => item.name === name);
         if (!found) throw new Error("没有这个文件");
         return (await files.read(who, found.file_id, "manager")).body;
       }
-      return (await files.readDrive(who, teamId, agentPath.slice("/crabteam-public/".length))).body;
+      return (await files.readDrive(who, projectId, agentPath.slice("/crabteam-public/".length))).body;
     },
-    async write(teamId, agentPath, body) {
-      const who = await actor(teamId);
-      await files.uploadDrive(who, teamId, agentPath.slice("/crabteam-public/".length), [body], "manager");
+    async write(projectId, agentPath, body) {
+      const who = await actor(projectId);
+      await files.uploadDrive(who, projectId, agentPath.slice("/crabteam-public/".length), [body], "manager");
     },
   };
 }
 
 export function createServices(store: Store, opts?: {
+  hubId?: string;
   now?: () => number;
   ringSize?: number;
   presenceTimeoutMs?: number;
@@ -116,126 +122,128 @@ export function createServices(store: Store, opts?: {
 }): {
   auth: Auth;
   team: TeamModule;
-  message: MessageModule;
   project: ProjectModule;
+  message: MessageModule;
+  planning: PlanningModule;
   event: EventModule;
   files: FilesModule;
   agentlink: AgentLink | null;
   sandbox: Sandbox | null;
 } {
-  let teamRoster: () => Promise<{ team_id: string; user_ids: string[] }[]> = async () => [];
+  let projectRoster: () => Promise<{ project_id: string; user_ids: string[] }[]> = async () => [];
   const agentlinkRef: { current: AgentLink | null } = { current: null };
   const sandboxRef: { current: Sandbox | null } = { current: null };
   const cloud = opts?.mode === "cloud";
-  const event = createEvent({
+  const event: EventModule = createEvent({
     ringSize: opts?.ringSize ?? 1000,
     now: opts?.now,
     presenceTimeoutMs: opts?.presenceTimeoutMs,
-    roster: () => teamRoster(),
+    roster: () => projectRoster(),
+    teamOwner: async userId => {
+      const person = await auth.user(userId);
+      if (!person?.team_id || person.is_admin) return;
+      const row = await team.getTeam(person.team_id);
+      return { user_id: row.owner_id, team_id: row.team_id };
+    },
     onPresence: (userId, online) => {
       if (agentlinkRef.current) void agentlinkRef.current.notifyOnline(userId, online);
-      else if (!online) void teamRef.resetRunning?.(userId);
+      else if (!online) void projectRef.resetRunning?.(userId);
     },
   });
-  const teamRef: {
-    purgeOwned: (userId: string) => Promise<void>;
+  const projectRef: {
     resetRunning?: (userId: string) => Promise<void>;
-  } = {
-    purgeOwned: async () => {
-      throw new Error("team 未装配");
-    },
-  };
+  } = {};
   const auth = createAuth(store, {
     now: opts?.now,
     publish: (userIds, item) => event.publish(userIds, item),
-    purgeTeams: (userId) => teamRef.purgeOwned(userId),
+    purgeTeams: (userId) => team.purgeOwned(userId),
   });
   const messageRef: { current: MessageModule | null } = { current: null };
-  const team = createTeam(store, {
+  const project = createProject(store, {
     now: opts?.now,
     publish: (userIds, item) => event.publish(userIds, item),
     appendSystem: (conversationId, text) => {
       if (!messageRef.current) throw new Error("message 未装配");
       return messageRef.current.appendSystem(conversationId, text);
     },
-    revokeMember: (userId, teamId) => auth.revokeMember(userId, teamId),
-    eraseTeam: (teamId) => auth.eraseTeam(teamId),
-    issueInvite: (teamId, displayName) => auth.issueInviteCode(teamId, displayName),
-    revokeInvite: (teamId, inviteId) => auth.revokeInvite(teamId, inviteId),
-    hasPendingInvite: (teamId, displayName) => auth.hasPendingInvite(teamId, displayName),
-    onTeamCreated: (created) => agentlinkRef.current?.notifyManagerSetup(created.team_id, created.owner_id) ?? Promise.resolve(),
-    provision: cloud ? async (teamId) => {
+    onProjectCreated: (created) => agentlinkRef.current?.notifyManagerSetup(created.project_id, created.owner_id) ?? Promise.resolve(),
+    provision: cloud ? async (projectId) => {
       const sandbox = sandboxRef.current;
       if (!sandbox) throw new Error("沙箱未装配");
-      await sandbox.create(teamId);
+      await sandbox.create(projectId);
     } : undefined,
-    deprovision: cloud ? async (teamId) => {
+    deprovision: cloud ? async (projectId) => {
       const sandbox = sandboxRef.current;
       if (!sandbox) throw new Error("沙箱未装配");
-      await sandbox.destroy(teamId);
+      await sandbox.destroy(projectId);
     } : undefined,
-    onMemberAdded: (teamId, ownerId) => agentlinkRef.current?.notifyEnsureAvatar(teamId, ownerId) ?? Promise.resolve(),
-    onMemberRemoved: (teamId, ownerId) => agentlinkRef.current?.notifyRemoveAgent(teamId, ownerId) ?? Promise.resolve(),
-    onTeamPurged: (teamId) => agentlinkRef.current?.notifyRemoveAgent(teamId) ?? Promise.resolve(),
-    onAgentEnabled: (teamId, ownerId, type, enabled) => (
-      agentlinkRef.current?.notifyEnabled(teamId, ownerId, type, enabled) ?? Promise.resolve()
+    onMemberAdded: (projectId, ownerId) => agentlinkRef.current?.notifyEnsureAvatar(projectId, ownerId) ?? Promise.resolve(),
+    onMemberRemoved: (projectId, ownerId) => agentlinkRef.current?.notifyRemoveAgent(projectId, ownerId) ?? Promise.resolve(),
+    onProjectPurged: async (projectId) => {
+      await agentlinkRef.current?.notifyRemoveAgent(projectId);
+      message.forgetProject(projectId);
+      files.forgetProject(projectId);
+    },
+    onAgentEnabled: (projectId, ownerId, type, enabled) => (
+      agentlinkRef.current?.notifyEnabled(projectId, ownerId, type, enabled) ?? Promise.resolve()
     ),
   });
-  teamRef.purgeOwned = (userId) => team.purgeOwned(userId);
-  teamRef.resetRunning = (userId) => team.resetRunningForUser(userId);
-  teamRoster = () => team.roster();
-  const projectRef: { current: ProjectModule | null } = { current: null };
+  projectRef.resetRunning = (userId) => project.resetRunningForUser(userId);
+  const team: TeamModule = createTeam(store, auth, project, event);
+  projectRoster = () => project.roster();
+  const planningRef: { current: PlanningModule | null } = { current: null };
   const files = createFiles(store, {
-    maxBytes: opts?.maxUploadBytes ?? 200 * 1024 * 1024,
-    getConversation: (conversationId) => team.getConversation(conversationId),
-    ensureAdmin: (actor, teamId) => team.assertAdmin(actor, teamId),
-    memberIds: async (teamId) => (await team.roster()).find((item) => item.team_id === teamId)?.user_ids ?? [],
-    avatarOf: (teamId, userId) => team.avatarOf(teamId, userId),
+    maxBytes: opts?.maxUploadBytes ?? 500 * 1024 * 1024,
+    getConversation: (conversationId) => project.getConversation(conversationId),
+    ensureAdmin: (actor, projectId) => project.assertAdmin(actor, projectId),
+    memberIds: async (projectId) => (await project.getProject(projectId))?.members.map(m => m.user_id) ?? [],
+    avatarOf: (projectId, userId) => project.avatarOf(projectId, userId),
     publish: (userIds, item) => event.publish(userIds, item),
   });
   const message = createMessage(store, {
     now: opts?.now,
     publish: (userIds, item) => event.publish(userIds, item),
-    getConversation: (conversationId) => team.getConversation(conversationId),
-    listConversations: (teamId) => team.listConversations(teamId),
-    ensureAdmin: (actor, teamId) => team.assertAdmin(actor, teamId),
-    adminOf: (teamId) => team.adminOf(teamId),
+    getConversation: (conversationId) => project.getConversation(conversationId),
+    listConversations: (projectId) => project.listConversations(projectId),
+    ensureAdmin: (actor, projectId) => project.assertAdmin(actor, projectId),
+    adminOf: (projectId) => project.adminOf(projectId),
     isOnline: (userId) => event.isOnline(userId),
-    avatarOf: (teamId, userId) => team.avatarOf(teamId, userId),
+    avatarOf: (projectId, userId) => project.avatarOf(projectId, userId),
     claimFiles: (actor, conv, fileIds, messageId, as) => files.claim(actor, conv, fileIds, messageId, as),
     unclaimFiles: (conv, fileIds, messageId) => files.unclaim(conv, fileIds, messageId),
-    submitFiles: (teamId, userId, fileIds) => projectRef.current?.submitForSender(teamId, userId, fileIds) ?? Promise.resolve(false),
+    submitFiles: (projectId, userId, fileIds) => planningRef.current?.submitForSender(projectId, userId, fileIds) ?? Promise.resolve(false),
     onAppended: (conv, stored) => {
       void agentlinkRef.current?.notifyAppended(conv, stored);
     },
   });
   messageRef.current = message;
-  const project = createProject(store, {
+  const planning = createPlanning(store, {
     now: opts?.now,
-    listFor: (actor) => team.listFor(actor),
-    setStatus: (teamId, status) => team.setStatus(teamId, status),
-    assertAdmin: (actor, teamId) => team.assertAdmin(actor, teamId),
-    getTeam: (teamId) => team.getTeam(teamId),
-    listConversations: (teamId) => team.listConversations(teamId),
+    visibleTo: project.visibleTo,
+    setStatus: (projectId, status) => project.setStatus(projectId, status),
+    assertAdmin: (actor, projectId) => project.assertAdmin(actor, projectId),
+    getProject: (projectId) => project.getProject(projectId),
+    listConversations: (projectId) => project.listConversations(projectId),
     appendSystem: (conversationId, text) => message.appendSystem(conversationId, text),
     appendPlanConfirm: (conversationId, payload) => message.appendPlanConfirm(conversationId, payload),
     publish: (userIds, item) => {
       event.publish(userIds, item);
-      if (item.type === "project.changed") void agentlinkRef.current?.notifyProjectChanged(item.team_id);
+      if (item.type === "project.changed") void agentlinkRef.current?.notifyProjectChanged(item.project_id);
     },
   });
-  projectRef.current = project;
+  planningRef.current = planning;
   if (cloud) {
     if (!opts?.sandboxImage) throw new Error("云侧模式缺少 sandbox_image");
     const sandbox = createSandbox({
+      hubId: opts.hubId,
       image: opts.sandboxImage,
       maxBytes: opts.maxUploadBytes,
-      files: sandboxFiles(files, team),
+      files: sandboxFiles(files, project),
     });
     sandboxRef.current = sandbox;
-    agentlinkRef.current = createAgentLink(store, { team, event, message, project, now: opts?.now, sandbox });
+    agentlinkRef.current = createAgentLink(store, { project, event, message, planning, now: opts?.now, sandbox });
   }
-  return { auth, team, message, project, event, files, agentlink: agentlinkRef.current, sandbox: sandboxRef.current };
+  return { auth, team, project, message, planning, event, files, agentlink: agentlinkRef.current, sandbox: sandboxRef.current };
 }
 
 export function requestControl(sockPath: string, command: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -247,17 +255,14 @@ export function requestControl(sockPath: string, command: Record<string, unknown
   });
 }
 
-async function hubAudience(services: { auth: Auth; team: TeamModule }): Promise<string[]> {
-  const ids = new Set((await services.auth.listAdmins()).map((item) => item.user_id));
-  for (const row of await services.team.roster()) {
-    for (const id of row.user_ids) ids.add(id);
-  }
-  return [...ids];
+async function hubAudience(services: { auth: Auth }) {
+  return services.auth.userIds();
 }
 
 async function handleControl(store: Store, services: {
   auth: Auth;
   team: TeamModule;
+  project: ProjectModule;
   event: EventModule;
   agentlink: AgentLink | null;
 }, command: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -283,10 +288,10 @@ async function handleControl(store: Store, services: {
     const name = parseName(String(command.name ?? ""));
     const found = (await services.auth.listAdmins()).find((item) => item.display_name === name);
     if (!found) throw new Error("没有这个管理员");
-    const teams = await services.team.countOwned(found.user_id);
-    if (command.yes !== true) throw new Error(`将删除 ${teams} 个 team，请加上 --yes`);
+    const projects = await services.project.countOwned(found.user_id);
+    if (command.yes !== true) throw new Error(`将删除 ${projects} 个 project，请加上 --yes`);
     await services.auth.removeAdmin(name);
-    return { ok: true, teams };
+    return { ok: true, projects };
   }
   if (command.cmd === "hub.rename") {
     const current = await config();
@@ -318,7 +323,7 @@ export async function startHub(opts: {
   dataRoot: string;
   listenPort?: number;
   now?: () => number;
-}): Promise<{ server: Server; port: number; config: HubConfig; auth: Auth; stop: () => void }> {
+}): Promise<{ server: Server; port: number; config: HubConfig; auth: Auth; stop: () => Promise<void> }> {
   const store = createStore(opts.dataRoot);
   if (!(await store.exists("hub.yaml"))) {
     throw new Error("数据目录未初始化，请先执行 pnpm cli init 或 crabteam-hub init");
@@ -331,31 +336,36 @@ export async function startHub(opts: {
   const services = createServices(store, {
     now: opts.now,
     mode: config.mode,
+    hubId: config.hub_id,
     sandboxImage: config.sandbox_image,
     ringSize: config.event_ring_size,
     presenceTimeoutMs: config.presence_timeout_seconds * 1000,
     maxUploadBytes: config.max_upload_mb * 1024 * 1024,
   });
-  await services.message.restore();
   await services.team.restore();
+  await services.files.restore();
+  await services.message.restore();
+  await services.project.restore();
   const stopPresence = services.event.start();
   const server = createApi({ store, ...services });
   let control: Awaited<ReturnType<typeof listenJsonLine>> | undefined;
   let agentServer: Awaited<ReturnType<typeof listenJsonLine>> | undefined;
   let agentProc: { stop: () => void } | undefined;
-  const stop = () => {
+  const stop = async () => {
     stopPresence();
-    services.team.stop();
     services.agentlink?.stop();
     agentProc?.stop();
     control?.close();
     agentServer?.close();
-    void store.unlinkSocket("hub.sock");
-    void store.unlinkSocket("hub-agent.sock");
-    void store.unlinkSocket("agent.sock");
+    await Promise.all([
+      services.project.stop(),
+      store.unlinkSocket("hub.sock"),
+      store.unlinkSocket("hub-agent.sock"),
+      store.unlinkSocket("agent.sock"),
+    ]);
   };
   try {
-    if (services.sandbox) await services.sandbox.startAll(await store.listDir("teams"));
+    if (services.sandbox) await services.sandbox.startAll(await store.listDir("projects"));
     await store.ensureSockDir();
     await store.unlinkSocket("hub.sock");
     control = await listenJsonLine(await store.controlSocketPath(), (command) => handleControl(store, services, command));
@@ -373,26 +383,25 @@ export async function startHub(opts: {
       await services.agentlink.waitReady(15000);
     }
   } catch (err) {
-    stop();
     server.close();
+    await stop();
     throw err;
   }
-  let stopped = false;
+  let stopping: Promise<void> | undefined;
   const shutdown = () => {
-    if (stopped) return;
-    stopped = true;
-    stop();
-    server.close();
+    if (!stopping) {
+      stopping = stop();
+      server.close();
+    }
+    return stopping;
   };
   server.on("close", () => {
-    if (stopped) return;
-    stopped = true;
-    stop();
+    stopping ??= stop();
   });
   try {
     await listen(server, config.listen_host, opts.listenPort ?? config.port);
   } catch (err) {
-    shutdown();
+    await shutdown();
     throw err;
   }
   const addr = server.address();

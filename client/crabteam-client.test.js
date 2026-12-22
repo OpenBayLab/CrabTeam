@@ -1,16 +1,11 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const {
-  isForbiddenDir,
-  isClientInternalDir,
-  defaultWorkdir,
-  prepareWorkdir,
-  installBuiltinSkills,
-  assertLocal,
-  toLocal,
-  toAgent,
-  resolveInside,
-} = require("./crabteam-client.js");
+import { isForbiddenDir, isClientInternalDir, assertLocal, toLocal, toAgent, resolveInside } from "./src/workspace/paths";
+import { prepareWorkdir, installBuiltinSkills, defaultWorkdir } from "./src/workspace/skills";
+import { serialize, load, save, normalizeManager } from "./src/state/storage";
+import { credKey, teamAdmin } from "./src/state/session";
+import { ClientHost } from "./src/state/types";
+const ctx = new ClientHost(18002, "").connect("h_a");
 
 const tmpDirs = [];
 
@@ -116,7 +111,7 @@ describe("path mapping", () => {
   it("resolveInside 拦截悬空软链接越界与分区穿越，并兼容符号链接工作目录", async () => {
     const realParent = await makeTmp();
     const realWorkdir = path.join(realParent, "real-wd");
-    await prepareWorkdir(realWorkdir);
+    await prepareWorkdir(ctx, realWorkdir);
     const linkParent = await makeTmp();
     const symlinkWorkdir = path.join(linkParent, "sym-wd");
     await fs.symlink(realWorkdir, symlinkWorkdir);
@@ -165,8 +160,8 @@ describe("path mapping", () => {
     await fs.writeFile(sentinel, "keep");
     await fs.mkdir(path.join(workdir, "system"), { recursive: true });
     await fs.symlink(outside, path.join(workdir, "system", "skills"));
-    await expect(installBuiltinSkills(workdir)).rejects.toMatchObject({ code: "path_forbidden" });
-    await expect(prepareWorkdir(workdir, "manager:tm_test")).rejects.toMatchObject({ code: "path_forbidden" });
+    await expect(installBuiltinSkills(ctx, workdir)).rejects.toMatchObject({ code: "path_forbidden" });
+    await expect(prepareWorkdir(ctx, workdir, "manager:tm_test")).rejects.toMatchObject({ code: "path_forbidden" });
     expect(await fs.readFile(sentinel, "utf8")).toBe("keep");
   });
 
@@ -184,34 +179,55 @@ describe("path mapping", () => {
     expect(() => assertLocal("data/t1/PROGRESS.md", "w")).toThrow("路径只读");
 
     const workdir = await makeTmp();
-    await prepareWorkdir(workdir);
+    await prepareWorkdir(ctx, workdir);
     await expect(fs.stat(path.join(workdir, "system"))).resolves.toBeTruthy();
     await expect(fs.stat(path.join(workdir, "tasks"))).resolves.toBeTruthy();
     await expect(fs.stat(path.join(workdir, "data"))).resolves.toBeTruthy();
   });
 
-  it("defaultWorkdir 在同名团队或跨角色目录冲突时自动消歧，同 ownerKey 保持幂等", async () => {
-    const clientData = await makeTmp();
-    const first = defaultWorkdir("crabteam-default-hub", "alice", "研发组", "manager:tm_1", {
-      dataDir: clientData,
-      owners: [],
-    });
-    expect(first).toBe(path.join(clientData, "workspaces", "crabteam-default-hub", "alice", "研发组"));
-    const owners = [{ key: "manager:tm_1", dir: first }];
-    expect(defaultWorkdir("crabteam-default-hub", "alice", "研发组", "manager:tm_1", {
-      dataDir: clientData,
-      owners,
-    })).toBe(first);
-    const second = defaultWorkdir("crabteam-default-hub", "alice", "研发组", "manager:tm_2", {
-      dataDir: clientData,
-      owners,
-    });
-    expect(second).toBe(path.join(clientData, "workspaces", "crabteam-default-hub", "alice", "研发组-2"));
-    owners.push({ key: "manager:tm_2", dir: second });
-    const third = defaultWorkdir("crabteam-default-hub", "alice", "研发组", "avatar:tm_1", {
-      dataDir: clientData,
-      owners,
-    });
-    expect(third).toBe(path.join(clientData, "workspaces", "crabteam-default-hub", "alice", "研发组-3"));
+  it("同号项目的状态与加入顺序无关，重启后仍按 Hub 隔离", async () => {
+    const root = await makeTmp();
+    const host = new ClientHost(18002, root);
+    const id = "p_xyz12345";
+    for (const hub_id of ["h_b", "h_a"]) {
+      const h = host.connect(hub_id);
+      h.managers[id] = normalizeManager(id, { hub_id, dir: path.join(root, hub_id) });
+      h.directories.set("t_1234abcz", { name: hub_id });
+    }
+    expect(host.connect("h_b").directories.get("t_1234abcz").name).toBe("h_b");
+    await save(host.connect("h_a"));
+    expect(serialize(host)).not.toHaveProperty("id_hubs");
+    const next = new ClientHost(18002, root);
+    next.connect("h_a");
+    await load(next);
+    for (const hub of ["h_a", "h_b"]) expect(next.connect(hub).managers[id].dir).toBe(path.join(root, hub));
+    delete next.connect("h_b").managers[id];
+    expect(next.connect("h_a").managers[id].project_id).toBe(id);
   });
+
+  it("默认工作目录按 Hub、登录用户与团队 ID 隔离", async () => {
+    const root = await makeTmp();
+    const first = defaultWorkdir("h_1", "u_aaaaaaaa", "t_abcdefg1", "p_z1234561", root);
+    expect(first).toBe(path.join(root, "workspaces", "h_1", "u_aaaaaaaa", "t_abcdefg1", "p_z1234561"));
+    expect(defaultWorkdir("h_1", "u_aaaaaaaa", "t_abcdefg1", "p_z1234561", root)).toBe(first);
+    expect(defaultWorkdir("h_2", "u_aaaaaaaa", "t_abcdefg1", "p_z1234561", root)).not.toBe(first);
+    expect(defaultWorkdir("h_1", "u_aaaaaaab", "t_abcdefg1", "p_z1234561", root)).not.toBe(first);
+    expect(defaultWorkdir("h_1", "u_aaaaaaaa", "t_abcdefg2", "p_z1234561", root)).not.toBe(first);
+    expect(defaultWorkdir("h_1", "u_aaaaaaaa", "t_abcdefg1", "p_z1234562", root)).not.toBe(first);
+    expect(() => defaultWorkdir("h_1", "u_aaaaaaaa", "t_../x", "p_z1234561", root)).toThrow();
+  });
+});
+
+it("管理员只由当前 Hub 的快照授权，刷新任务按团队用户隔离", () => {
+  const host = new ClientHost(18002, "");
+  const hub = host.connect("h_first");
+  hub.admin = { kind: "admin", hub_id: "h_first", user_id: "u_owner" };
+  hub.directories.set("t_a", { role: "admin" });
+  hub.directories.set("t_b", { role: "member" });
+  expect(teamAdmin(hub, "t_a")).toBe(hub.admin);
+  expect(() => teamAdmin(hub, "t_b")).toThrow();
+  expect(() => teamAdmin(host.connect("h_second"), "t_a")).toThrow();
+  expect(serialize(host).admins[0]).not.toHaveProperty("team_ids");
+  const key = user_id => credKey({ kind: "member", team_id: "t_b", user_id });
+  expect(key("u_first")).not.toBe(key("u_second"));
 });

@@ -1,0 +1,24 @@
+:root {
+  --se: squircle;
+}
+
+*,
+::before,
+::after {
+  --se-radius: 0px;
+  border-radius: var(--se-radius);
+  corner-shape: var(--se);
+}
+::-webkit-scrollbar-thumb {
+  border-radius: var(--se-radius, 0px);
+  corner-shape: var(--se);
+}
+::-webkit-progress-bar,
+::-webkit-progress-value {
+  border-radius: inherit;
+  corner-shape: var(--se);
+}
+::-moz-progress-bar {
+  border-radius: inherit;
+  corner-shape: var(--se);
+}
